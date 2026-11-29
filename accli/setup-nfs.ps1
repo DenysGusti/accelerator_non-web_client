@@ -229,8 +229,8 @@ try {
     # Run the background daemon process elevated (since task runs as SYSTEM)
     & $cfg.hf_mount_bin @mountArgs > $logFile 2> $errFile
     if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne $null) {
-        Add-Content -Path $errFile -Value "Process exited with code `$LASTEXITCODE"
-        exit `$LASTEXITCODE
+        Add-Content -Path $errFile -Value "Process exited with code $LASTEXITCODE"
+        exit $LASTEXITCODE
     }
 } catch {
     Write-Error "Failed to execute hf-mount-nfs.exe."

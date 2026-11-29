@@ -32,6 +32,24 @@ from . import xet_cache
 from . import internal_certs
 from .file_filter import UploadNotConfirmed, confirm_version_control, iter_selected_files
 from .version_checker import check_for_updates, get_upgrade_instruction
+from .windows_mount import (
+    cleanup_stale_rdp_namespace_entries,
+    cleanup_stuck_windows_mount_processes,
+    configure_windows_explorer_drive_label,
+    configure_windows_nfs_drive_cache,
+    ensure_nfs_daemon_stable,
+    find_available_windows_drive,
+    is_nfs_daemon_running,
+    is_nfs_kernel_driver_active,
+    is_windows_drive_mapped,
+    locate_setup_nfs_script,
+    map_windows_network_drive,
+    print_windows_mount_logs,
+    start_nfs_watcher,
+    stop_nfs_watcher,
+    sync_windows_nfs_helper_scripts,
+    wait_for_nfs_portmapper,
+)
 
 warnings.filterwarnings('ignore')
 
@@ -1213,35 +1231,6 @@ mount_app = typer.Typer(
 app.add_typer(mount_app, name="mount")
 
 
-def is_windows_drive_mapped(drive: str) -> bool:
-    """Non-blocking check if a Windows drive letter is currently mapped using Win32 GetLogicalDrives()."""
-    import ctypes
-    letter = drive.strip().rstrip(":\\/").upper()
-    if len(letter) != 1 or not letter.isalpha():
-        return os.path.exists(drive)
-    try:
-        bitmask = ctypes.windll.kernel32.GetLogicalDrives()
-        return bool(bitmask & (1 << (ord(letter) - ord("A"))))
-    except Exception:
-        return os.path.exists(f"{letter}:\\")
-
-
-def find_available_windows_drive(preferred: str) -> str:
-    """Finds an available Windows drive letter, starting with preferred, then checking others."""
-    import os
-    preferred = preferred.upper()
-    if not is_windows_drive_mapped(preferred):
-        return f"{preferred}:"
-        
-    # Search order: subsequent letters first, then previous descending to D
-    search_order = ["X", "Y", "Z"] + [chr(x) for x in range(ord("V"), ord("D") - 1, -1)]
-    for letter in search_order:
-        if not is_windows_drive_mapped(letter):
-            return f"{letter}:"
-            
-    raise RuntimeError("No available Windows drive letters found.")
-
-
 def validate_project_slug(server_url: str, project_slug: str) -> None:
     """
     Validates that project_slug exists on the backend before launching the mount daemon.
@@ -1282,528 +1271,6 @@ def validate_project_slug(server_url: str, project_slug: str) -> None:
     elif not resp.ok:
         print(f"[bold red]ERROR: Unexpected server response ({resp.status_code}) when validating project slug.[/bold red]")
         raise typer.Exit(1)
-
-
-def start_nfs_watcher(mount_point: str, interval: int):
-    """Starts a lightweight background watcher in the user session that notifies Explorer when remote changes occur."""
-    import sys
-    import subprocess
-    from pathlib import Path
-    
-    watcher_script = Path(__file__).parent / "nfs_watcher.py"
-    if not watcher_script.is_file():
-        return
-    
-    # Locate Python interpreter (prefer pythonw to run completely windowless if available)
-    py_exec = sys.executable
-    parent_dir = Path(py_exec).parent
-    pythonw = parent_dir / "pythonw.exe"
-    if pythonw.is_file():
-        executable = str(pythonw)
-    else:
-        executable = py_exec
-        
-    try:
-        # DETACHED_PROCESS (0x00000008) | CREATE_NEW_PROCESS_GROUP (0x00000200) | CREATE_NO_WINDOW (0x08000000)
-        creationflags = 0x08000008 | 0x00000200
-        proc = subprocess.Popen(
-            [executable, str(watcher_script), str(mount_point), str(interval)],
-            creationflags=creationflags,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            close_fds=True
-        )
-        pid_file = Path.home() / ".accli" / "nfs_watcher.pid"
-        try:
-            pid_file.parent.mkdir(parents=True, exist_ok=True)
-            pid_file.write_text(str(proc.pid), encoding="utf-8")
-        except Exception:
-            pass
-    except Exception:
-        pass
-
-
-def stop_nfs_watcher(mount_point: str):
-    """Signals and stops any active background NFS watcher process."""
-    import os
-    import subprocess
-    from pathlib import Path
-    import ctypes
-    kernel32 = ctypes.windll.kernel32
-    
-    # 1. Graceful cooperative shutdown via Windows Named Event
-    try:
-        EVENT_MODIFY_STATE = 0x0002
-        drive = Path(mount_point).drive.upper().rstrip(":")
-        evt_name = f"Local\\accli_watcher_{drive}_stop" if drive else "Local\\accli_watcher_stop"
-        h_evt = kernel32.OpenEventW(EVENT_MODIFY_STATE, False, evt_name)
-        if h_evt:
-            kernel32.SetEvent(h_evt)
-            kernel32.CloseHandle(h_evt)
-            time.sleep(0.1)
-    except Exception:
-        pass
-
-    # 2. Clean up user-scoped PID file
-    pid_file = Path.home() / ".accli" / "nfs_watcher.pid"
-    if pid_file.is_file():
-        try:
-            pid_str = pid_file.read_text(encoding="utf-8").strip()
-            if pid_str and pid_str != str(os.getpid()):
-                subprocess.run(["taskkill", "/F", "/PID", pid_str], capture_output=True)
-        except Exception:
-            pass
-        try:
-            pid_file.unlink()
-        except Exception:
-            pass
-
-
-def cleanup_stuck_windows_mount_processes():
-    """Terminate any orphaned mount.exe / umount.exe instances that block Windows NFS client."""
-    import subprocess
-    try:
-        subprocess.run(["taskkill", "/f", "/im", "mount.exe"], capture_output=True)
-    except Exception:
-        pass
-    try:
-        subprocess.run(["taskkill", "/f", "/im", "umount.exe"], capture_output=True)
-        subprocess.run(["taskkill", "/f", "/im", "net.exe"], capture_output=True)
-    except Exception:
-        pass
-
-
-def cleanup_stale_rdp_namespace_entries():
-    """
-    Remove disconnected/stale RDP redirected drive entries (\\\\tsclient\\<drive>) from the user's
-    Explorer MyComputer Namespace registry key.
-    When Windows Client for NFS (NfsClnt) is active, any dead \\\\tsclient\\<drive> shortcut in
-    'This PC' fails in RDPNP and falls through Windows MUP to NfsClnt, which attempts to resolve
-    'tsclient' via DNS/NetBIOS/RPC and freezes new Explorer 'This PC' views for 21+ seconds.
-    """
-    import subprocess
-    ps_script = (
-        "$activeShares = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)\n"
-        "net use 2>$null | ForEach-Object {\n"
-        "    if ($_ -match '(\\\\\\\\tsclient\\\\[a-zA-Z0-9_$]+)') {\n"
-        "        [void]$activeShares.Add($matches[1])\n"
-        "    }\n"
-        "}\n"
-        "Get-ChildItem 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\SessionInfo\\*\\MyComputer\\Namespace\\*' -ErrorAction SilentlyContinue | ForEach-Object {\n"
-        "    $clsid = $_.PSChildName\n"
-        "    $bag = Get-ItemProperty \"HKCU:\\Software\\Classes\\CLSID\\$clsid\\Instance\\InitPropertyBag\" -ErrorAction SilentlyContinue\n"
-        "    if ($bag -and $bag.Target -and $bag.Target -match '^\\\\\\\\tsclient\\\\') {\n"
-        "        if (-not $activeShares.Contains($bag.Target)) {\n"
-        "            Remove-Item -LiteralPath $_.PSPath -Recurse -Force -ErrorAction SilentlyContinue\n"
-        "        }\n"
-        "    }\n"
-        "}\n"
-    )
-    try:
-        subprocess.run(
-            ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", ps_script],
-            capture_output=True,
-            text=True,
-            errors="replace",
-            timeout=5,
-            creationflags=0x08000000  # CREATE_NO_WINDOW
-        )
-    except Exception:
-        pass
-
-
-def is_nfs_daemon_running() -> bool:
-    """Check if hf-mount-nfs.exe is currently running."""
-    import subprocess
-    try:
-        res = subprocess.run(["tasklist", "/FI", "IMAGENAME eq hf-mount-nfs.exe"], capture_output=True, text=True, errors="replace")
-        return res.stdout is not None and "hf-mount-nfs.exe" in res.stdout
-    except Exception:
-        return False
-
-
-def is_nfs_kernel_driver_active() -> bool:
-    """Check if the Windows Client for NFS kernel redirector driver (NfsRdr) is loaded and running."""
-    import subprocess
-    import shutil
-    if not shutil.which("mount.exe") and not os.path.isfile("C:\\Windows\\System32\\mount.exe"):
-        return False
-    try:
-        res = subprocess.run(["sc.exe", "query", "NfsRdr"], capture_output=True, text=True, errors="replace")
-        if res.stdout and "RUNNING" in res.stdout:
-            return True
-        # If stopped, try to start it
-        subprocess.run(["sc.exe", "start", "NfsRdr"], capture_output=True)
-        check = subprocess.run(["sc.exe", "query", "NfsRdr"], capture_output=True, text=True, errors="replace")
-        return check.stdout is not None and "RUNNING" in check.stdout
-    except Exception:
-        return False
-
-
-def wait_for_nfs_portmapper(host: str, port: int, timeout: float) -> bool:
-    """Poll until the NFS daemon's portmapper is accepting TCP connections and is stable."""
-    import socket
-    start = time.time()
-    consecutive_success = 0
-    while time.time() - start < timeout:
-        try:
-            with socket.create_connection((host, port), timeout=0.5):
-                consecutive_success += 1
-                if consecutive_success >= 2:
-                    time.sleep(1.0)
-                    return True
-        except (socket.error, OSError):
-            consecutive_success = 0
-            time.sleep(0.3)
-    return False
-
-
-def ensure_nfs_daemon_stable(timeout: float) -> bool:
-    """
-    Ensure the NFS daemon starts and survives any delayed UMNT packet flushed by Windows NFS client.
-    If the daemon exits due to UMNT, re-triggers the Task Scheduler task to start a fresh daemon.
-    """
-    import subprocess
-    for attempt in range(3):
-        if not wait_for_nfs_portmapper("127.0.0.1", 111, timeout):
-            return False
-
-        # Windows NFS client kernel redirector flushes delayed UMNT within 7-8 seconds of portmapper binding
-        exited = False
-        for _ in range(16):
-            time.sleep(0.5)
-            if not is_nfs_daemon_running():
-                exited = True
-                break
-
-        if not exited:
-            # Daemon remained running and stable without being killed by delayed UMNT
-            return True
-
-        # Daemon consumed the queued UMNT packet and terminated cleanly. Re-trigger task!
-        time.sleep(1.0)
-        subprocess.run(["schtasks", "/run", "/tn", "accli-mount-nfs"], capture_output=True)
-
-    return wait_for_nfs_portmapper("127.0.0.1", 111, timeout)
-
-
-def configure_windows_nfs_drive_cache(drive_str: str):
-    """
-    Configure per-drive Windows Client for NFS registry settings in HKCU before mounting.
-    Disables NfsRdr per-drive lookup/readdir/attribute caching so renamed or recreated
-    directories do not serve stale NFS filehandles from the Windows kernel redirector cache.
-    """
-    letter = drive_str.strip().rstrip(":\\/").upper()
-    if len(letter) != 1 or not letter.isalpha():
-        return
-    try:
-        import winreg
-        base_key_path = f"Software\\Microsoft\\ClientForNFS\\CurrentVersion\\Persistent\\{letter}"
-        with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, base_key_path, 0, winreg.KEY_SET_VALUE) as k:
-            winreg.SetValueEx(k, "NFSLookup", 0, winreg.REG_DWORD, 0)
-            winreg.SetValueEx(k, "NFSReaddir", 0, winreg.REG_DWORD, 0)
-        cache_key_path = f"{base_key_path}\\Cache"
-        with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, cache_key_path, 0, winreg.KEY_SET_VALUE) as ck:
-            winreg.SetValueEx(ck, "FileAttributeCache", 0, winreg.REG_DWORD, 0)
-            winreg.SetValueEx(ck, "AttributeTimeDelta", 0, winreg.REG_DWORD, 1)
-            winreg.SetValueEx(ck, "RemoteWriteCache", 0, winreg.REG_DWORD, 0)
-    except Exception:
-        pass
-
-
-WINDOWS_NFS_LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "localhost.")
-
-
-def _get_windows_boot_epoch() -> int | None:
-    """Return approximate Unix epoch (seconds) of the current Windows boot, or None."""
-    try:
-        import ctypes
-        kernel32 = ctypes.windll.kernel32
-        kernel32.GetTickCount64.restype = ctypes.c_uint64
-        uptime_secs = kernel32.GetTickCount64() / 1000.0
-        return int(time.time() - uptime_secs)
-    except Exception:
-        return None
-
-
-def _stale_windows_nfs_hosts_path() -> Path:
-    return Path.home() / ".accli" / "nfs_stale_hosts.json"
-
-
-def _load_stale_windows_nfs_hosts() -> set[str]:
-    """Load loopback hosts known to have a pinned stale NfsRdr V_NET_ROOT during the current Windows boot."""
-    boot_epoch = _get_windows_boot_epoch()
-    if boot_epoch is None:
-        return set()
-    state_path = _stale_windows_nfs_hosts_path()
-    try:
-        if not state_path.is_file():
-            return set()
-        data = json.loads(state_path.read_text(encoding="utf-8"))
-        saved_boot = int(data.get("boot_epoch", 0))
-        if abs(saved_boot - boot_epoch) > 60:
-            return set()
-        hosts = data.get("stale_hosts", [])
-        return {h for h in hosts if h in WINDOWS_NFS_LOOPBACK_HOSTS}
-    except Exception:
-        return set()
-
-
-def _save_stale_windows_nfs_hosts(stale_hosts: set[str]) -> None:
-    """Persist loopback hosts known to be pinned stale for the current Windows boot."""
-    boot_epoch = _get_windows_boot_epoch()
-    if boot_epoch is None:
-        return
-    state_path = _stale_windows_nfs_hosts_path()
-    try:
-        state_path.parent.mkdir(parents=True, exist_ok=True)
-        payload = {
-            "boot_epoch": boot_epoch,
-            "stale_hosts": [h for h in WINDOWS_NFS_LOOPBACK_HOSTS if h in stale_hosts],
-        }
-        state_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-    except Exception:
-        pass
-
-
-def _is_windows_stale_nfs_handle_error(exc: OSError) -> bool:
-    """
-    Return True when an OSError indicates Windows NfsRdr received NFS3ERR_STALE
-    (mapped to WinError 6 / errno 9 'The handle is invalid') from a pinned kernel
-    V_NET_ROOT still carrying an older hf-mount-nfs.exe filehandle generation.
-    """
-    return getattr(exc, "winerror", None) == 6 or exc.errno == 9
-
-
-def _broadcast_windows_drive_change(drive_root: str, arrival: bool = True) -> None:
-    """
-    Notify already-open Windows Explorer windows ('This PC' and the navigation pane)
-    immediately when a network drive is added or removed, instead of waiting for Explorer's
-    background refresh.
-    """
-    letter = drive_root.strip().rstrip(":\\/").upper()
-    if len(letter) != 1 or not letter.isalpha():
-        return
-    try:
-        import ctypes
-        from ctypes import wintypes
-
-        class _DEV_BROADCAST_VOLUME(ctypes.Structure):
-            _fields_ = [
-                ("dbcv_size", wintypes.DWORD),
-                ("dbcv_devicetype", wintypes.DWORD),
-                ("dbcv_reserved", wintypes.DWORD),
-                ("dbcv_unitmask", wintypes.DWORD),
-                ("dbcv_flags", wintypes.WORD),
-            ]
-
-        vol = _DEV_BROADCAST_VOLUME(
-            ctypes.sizeof(_DEV_BROADCAST_VOLUME),
-            0x00000002,  # DBT_DEVTYP_VOLUME
-            0,
-            1 << (ord(letter) - ord("A")),
-            0x0002,  # DBTF_NET
-        )
-        result = ctypes.c_size_t(0)
-        ctypes.windll.user32.SendMessageTimeoutW(
-            0xFFFF,  # HWND_BROADCAST
-            0x0219,  # WM_DEVICECHANGE
-            0x8000 if arrival else 0x8004,  # DBT_DEVICEARRIVAL / DBT_DEVICEREMOVECOMPLETE
-            ctypes.byref(vol),
-            0x0002,  # SMTO_ABORTIFHUNG
-            500,
-            ctypes.byref(result),
-        )
-    except Exception:
-        pass
-    try:
-        import ctypes
-        shell32 = ctypes.windll.shell32
-        pidl = ctypes.c_void_p()
-        # CSIDL_DRIVES (0x0011) = 'This PC'
-        if shell32.SHGetSpecialFolderLocation(None, 0x0011, ctypes.byref(pidl)) == 0 and pidl:
-            try:
-                # SHCNE_UPDATEDIR (0x00001000), SHCNF_IDLIST | SHCNF_FLUSHNOWAIT (0x2000)
-                shell32.SHChangeNotify(0x00001000, 0x2000, pidl, None)
-            finally:
-                ctypes.windll.ole32.CoTaskMemFree(pidl)
-    except Exception:
-        pass
-
-
-def configure_windows_explorer_drive_label(drive_root: str, label: str = "", host: str = "127.0.0.1", notify: bool = True):
-    r"""
-    Set the Windows Explorer MountPoints2 label for \\<host>\! and broadcast shell notifications
-    so Explorer displays the project/share name instead of a generic 'Network Drive (W:)'.
-    """
-    display_label = f"Accelerator ({label})" if label else "Accelerator"
-    try:
-        import winreg
-        for subkey in (f"##{host}#!", f"##{host}#!#"):
-            key_path = f"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\MountPoints2\\{subkey}"
-            with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, key_path, 0, winreg.KEY_SET_VALUE) as k:
-                winreg.SetValueEx(k, "_LabelFromReg", 0, winreg.REG_SZ, display_label)
-    except Exception:
-        pass
-    if not notify:
-        return
-    try:
-        import ctypes
-        # SHCNE_DRIVEADD (0x00000100), SHCNE_RENAMEFOLDER (0x00020000), SHCNE_UPDATEITEM (0x00002000)
-        # SHCNF_PATHW | SHCNF_FLUSHNOWAIT (0x2005)
-        ctypes.windll.shell32.SHChangeNotify(0x00000100, 0x2005, drive_root, None)
-        ctypes.windll.shell32.SHChangeNotify(0x00020000, 0x2005, drive_root, None)
-        ctypes.windll.shell32.SHChangeNotify(0x00002000, 0x2005, drive_root, None)
-    except Exception:
-        pass
-    _broadcast_windows_drive_change(drive_root, arrival=True)
-
-
-def map_windows_network_drive(mount_point_abs, max_attempts: int, label: str = "") -> tuple[bool, str]:
-    """
-    Attempt to map the NFS share to the requested drive letter using mount.exe.
-    Retries with cleanup if Windows NFS client returns a transient error, and falls back
-    across loopback UNC host aliases if Windows NfsRdr has pinned a stale kernel V_NET_ROOT.
-    """
-    import subprocess
-    cleanup_stale_rdp_namespace_entries()
-    target_str = str(mount_point_abs).rstrip("\\/")
-    if re.match(r"^[a-zA-Z]$", target_str):
-        target_str += ":"
-    configure_windows_nfs_drive_cache(target_str)
-
-    last_err = ""
-    drive_root = str(mount_point_abs).rstrip("\\/") + "\\"
-    stale_hosts: set[str] = _load_stale_windows_nfs_hosts()
-    # If all aliases were previously marked stale, retry from the start in case the user released handles
-    if len(stale_hosts) >= len(WINDOWS_NFS_LOOPBACK_HOSTS):
-        stale_hosts.clear()
-    host_index = next(
-        (i for i, h in enumerate(WINDOWS_NFS_LOOPBACK_HOSTS) if h not in stale_hosts),
-        0,
-    )
-    total_attempts = max(max_attempts, len(WINDOWS_NFS_LOOPBACK_HOSTS))
-
-    for attempt in range(1, total_attempts + 1):
-        nfs_host = WINDOWS_NFS_LOOPBACK_HOSTS[host_index]
-        unc_share = f"\\\\{nfs_host}\\!"
-        mount_cmd = [
-            "C:\\Windows\\System32\\mount.exe",
-            "-o", "mtype=soft",
-            "-o", "timeout=2",
-            "-o", "retry=2",
-            "-o", "rsize=32",
-            "-o", "wsize=32",
-            "-o", "anon",
-            "-o", "nolock",
-            unc_share,
-            target_str,
-        ]
-        print(f"[cyan]Mapping network drive [white]{target_str}[/white] ({unc_share})...[/cyan]")
-        configure_windows_explorer_drive_label(drive_root, label, host=nfs_host, notify=False)
-        cleanup_stuck_windows_mount_processes()
-
-        # Ensure any prior accli-umount-nfs task has finished and NfsClnt is RUNNING (prevents Network Error - 1222)
-        for _ in range(10):
-            umount_check = subprocess.run(["schtasks", "/query", "/tn", "accli-umount-nfs"], capture_output=True, text=True, errors="replace")
-            clnt_check = subprocess.run(["sc.exe", "query", "NfsClnt"], capture_output=True, text=True, errors="replace")
-            if (not umount_check.stdout or "Running" not in umount_check.stdout) and (clnt_check.stdout and "RUNNING" in clnt_check.stdout):
-                break
-            time.sleep(0.5)
-
-        # If daemon died before or between attempts, revive it
-        if not is_nfs_daemon_running():
-            subprocess.run(["schtasks", "/run", "/tn", "accli-mount-nfs"], capture_output=True)
-            wait_for_nfs_portmapper("127.0.0.1", 111, 10.0)
-
-        try:
-            res = subprocess.run(mount_cmd, capture_output=True, text=True, errors="replace", timeout=15)
-            if res.returncode == 0:
-                # Confirm drive is actually mounted and queryable
-                drive_ready = False
-                stale_handle = False
-                empty_ok_count = 0
-                for _ in range(10):
-                    try:
-                        if os.path.exists(drive_root):
-                            entries = os.listdir(drive_root)
-                            if len(entries) > 0:
-                                drive_ready = True
-                                configure_windows_explorer_drive_label(drive_root, label, host=nfs_host)
-                                return True, (res.stdout or "").strip()
-                            empty_ok_count += 1
-                            if empty_ok_count >= 2:
-                                drive_ready = True
-                                configure_windows_explorer_drive_label(drive_root, label, host=nfs_host)
-                                return True, (res.stdout or "").strip()
-                    except OSError as exc:
-                        if _is_windows_stale_nfs_handle_error(exc):
-                            stale_handle = True
-                            break
-                    time.sleep(0.5)
-
-                if stale_handle:
-                    # Windows NfsRdr is NOT_STOPPABLE and has pinned a stale V_NET_ROOT for unc_share
-                    # (from an earlier hf-mount-nfs.exe generation). Unmap the drive letter and switch
-                    # to another loopback UNC hostname so NfsRdr creates a fresh V_NET_ROOT without
-                    # restarting the healthy NFS daemon.
-                    stale_hosts.add(nfs_host)
-                    _save_stale_windows_nfs_hosts(stale_hosts)
-                    try:
-                        subprocess.run(["net", "use", target_str, "/delete", "/y"], capture_output=True, timeout=5)
-                    except subprocess.TimeoutExpired:
-                        cleanup_stuck_windows_mount_processes()
-                    next_index = next(
-                        (i for i, h in enumerate(WINDOWS_NFS_LOOPBACK_HOSTS) if h not in stale_hosts),
-                        None,
-                    )
-                    if next_index is not None:
-                        host_index = next_index
-                        next_host = WINDOWS_NFS_LOOPBACK_HOSTS[host_index]
-                        print(
-                            f"[yellow]Stale Windows NFS kernel cache detected for {unc_share}; "
-                            f"switching to \\\\{next_host}\\!...[/yellow]"
-                        )
-                        continue
-                    aliases = ", ".join(WINDOWS_NFS_LOOPBACK_HOSTS)
-                    return False, (
-                        f"Windows NFS kernel driver (NfsRdr) has pinned stale mount handles for all "
-                        f"loopback aliases ({aliases}). Close any Explorer windows or processes still "
-                        f"using {target_str} or restart Windows to clear the kernel NFS cache."
-                    )
-
-                if not drive_ready:
-                    last_err = f"mount.exe reported success but drive {drive_root} was empty or not accessible"
-                    # Clean up the stale mount connection and reset NfsClnt so next attempt can remount fresh
-                    subprocess.run(["net", "use", target_str, "/delete", "/y"], capture_output=True)
-                    subprocess.run(["schtasks", "/run", "/tn", "accli-umount-nfs"], capture_output=True)
-                    for _ in range(16):
-                        time.sleep(0.5)
-                        umount_check = subprocess.run(["schtasks", "/query", "/tn", "accli-umount-nfs"], capture_output=True, text=True, errors="replace")
-                        clnt_check = subprocess.run(["sc.exe", "query", "NfsClnt"], capture_output=True, text=True, errors="replace")
-                        if (not umount_check.stdout or "Running" not in umount_check.stdout) and (clnt_check.stdout and "RUNNING" in clnt_check.stdout):
-                            break
-            else:
-                last_err = (res.stderr or res.stdout or "").strip()
-                if "85" in last_err or "already in use" in last_err.lower():
-                    # Release stale network drive letter without unmounting the daemon UNC path
-                    subprocess.run(["net", "use", target_str, "/delete", "/y"], capture_output=True)
-                    time.sleep(1.0)
-        except subprocess.TimeoutExpired:
-            last_err = "mount.exe command timed out"
-            cleanup_stuck_windows_mount_processes()
-        except Exception as e:
-            last_err = str(e)
-
-        if attempt < total_attempts:
-            # Check if daemon needs recovery
-            if not is_nfs_daemon_running():
-                subprocess.run(["schtasks", "/run", "/tn", "accli-mount-nfs"], capture_output=True)
-            wait_for_nfs_portmapper("127.0.0.1", 111, 3.0)
-            time.sleep(1.0 + (attempt * 0.5))
-
-    return False, last_err
 
 
 def enable_windows_nfs_features():
@@ -1908,42 +1375,7 @@ def enable_windows_nfs_features():
     reg_ok = reg_ok and anon_ok and cache_ok
     
     if nfs_ok and reg_ok and task_ok and cert_ok:
-        # Ensure run-umount-helper.ps1 includes fast nfsclnt termination and NfsRdr/NfsClnt kernel cache flush
-        try:
-            umount_helper = Path("C:/ProgramData/accli/run-umount-helper.ps1")
-            if umount_helper.is_file():
-                content = umount_helper.read_text(encoding="utf-8", errors="ignore")
-                if 'Stop-Process -Name "nfsclnt"' not in content:
-                    umount_helper.write_text(
-                        'try {\n'
-                        '    if (Get-Command Stop-ScheduledTask -ErrorAction SilentlyContinue) {\n'
-                        '        Stop-ScheduledTask -TaskName "accli-mount-nfs" -ErrorAction SilentlyContinue | Out-Null\n'
-                        '    } else {\n'
-                        '        schtasks /end /tn "accli-mount-nfs" 2> $null | Out-Null\n'
-                        '    }\n'
-                        '} catch {}\n\n'
-                        'try {\n'
-                        '    Get-CimInstance Win32_Process -Filter "name=\'hf-mount-nfs.exe\'" | ForEach-Object {\n'
-                        '        Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue | Out-Null\n'
-                        '    }\n'
-                        '} catch {}\n\n'
-                        '# Force-kill nfsclnt.exe so NfsClnt never hangs in STOP_PENDING, then cycle NfsRdr & NfsClnt to flush stale kernel V_NET_ROOT cache\n'
-                        'try {\n'
-                        '    Stop-Process -Name "nfsclnt" -Force -ErrorAction SilentlyContinue | Out-Null\n'
-                        '    Stop-Service -Name "NfsClnt" -Force -ErrorAction SilentlyContinue | Out-Null\n'
-                        '    Stop-Service -Name "NfsRdr" -Force -ErrorAction SilentlyContinue | Out-Null\n'
-                        '    Start-Service -Name "NfsRdr" -ErrorAction SilentlyContinue | Out-Null\n'
-                        '    for ($i = 0; $i -lt 5; $i++) {\n'
-                        '        $svc = Get-Service -Name "NfsClnt" -ErrorAction SilentlyContinue\n'
-                        '        if ($svc -and $svc.Status -eq \'Running\') { break }\n'
-                        '        Start-Service -Name "NfsClnt" -ErrorAction SilentlyContinue | Out-Null\n'
-                        '        Start-Sleep -Milliseconds 500\n'
-                        '    }\n'
-                        '} catch {}\n',
-                        encoding="utf-8",
-                    )
-        except Exception:
-            pass
+        sync_windows_nfs_helper_scripts()
         print("[bold green][OK] Windows NFS client features, registry policies, Task Scheduler gateway, and IIASA storage certificate are already configured.[/bold green]")
         return
 
@@ -1969,25 +1401,12 @@ def enable_windows_nfs_features():
         print(f"[yellow]The IIASA storage certificate ({storage_cert.host}) must be installed for direct data transfer.[/yellow]")
     print("[yellow]Administrative setup is required to configure the Windows NFS mount gateway.[/yellow]")
     print("[italic]A UAC administrator elevation prompt will appear shortly. Please approve it...[/italic]")
-    
-    # 2. Locate and load the static setup-nfs.ps1 script (Single Source of Truth)
-    import sys
-    from pathlib import Path
-    
-    script_dir = Path(__file__).parent
-    if hasattr(sys, "_MEIPASS"):
-        setup_script_path = Path(sys._MEIPASS) / "setup-nfs.ps1"
-    else:
-        setup_script_path = script_dir / "setup-nfs.ps1"
 
-    if not setup_script_path.is_file():
-        # Fallback to dev workspace relative path just in case
-        dev_path = (script_dir / ".." / "accli" / "setup-nfs.ps1").resolve()
-        if dev_path.is_file():
-            setup_script_path = dev_path
-        else:
-            print("[bold red]ERROR: Windows NFS Setup script 'setup-nfs.ps1' not found inside package.[/bold red]")
-            raise typer.Exit(1)
+    # 2. Locate and load the static setup-nfs.ps1 script (Single Source of Truth)
+    setup_script_path = locate_setup_nfs_script()
+    if setup_script_path is None:
+        print("[bold red]ERROR: Windows NFS Setup script 'setup-nfs.ps1' not found inside package.[/bold red]")
+        raise typer.Exit(1)
 
     try:
         setup_script_content = setup_script_path.read_text(encoding="utf-8")
@@ -2229,15 +1648,6 @@ def mount_start(
 
         print(f"[bold cyan]Starting Windows NFS mount for project '[white]{project_slug}[/white]' at '[white]{mount_point_abs}[/white]' in background...[/bold cyan]")
         
-        # Prepare background logger
-        log_file_path = Path.home() / ".accli" / "mount.log"
-        # Ensure directory exists
-        log_file_path.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            log_file = open(log_file_path, "a", encoding="utf-8")
-        except Exception:
-            log_file = subprocess.DEVNULL
-
         import subprocess
         try:
             import ctypes
@@ -2308,6 +1718,7 @@ def mount_start(
                     print("[cyan]Waiting for elevated NFS daemon to initialize...[/cyan]")
                     if not ensure_nfs_daemon_stable(30.0):
                         print("[bold red][ERROR] Timed out waiting for NFS daemon to bind to 127.0.0.1:111.[/bold red]")
+                        print_windows_mount_logs()
                         # Clean up the scheduled task so a slow-starting daemon does not linger as a zombie
                         subprocess.run(["schtasks", "/run", "/tn", "accli-umount-nfs"], capture_output=True)
                         raise typer.Exit(1)
@@ -2323,6 +1734,7 @@ def mount_start(
                         print(f"[bold red][ERROR] NFS daemon started, but failed to map drive {mount_point_abs} in user session.[/bold red]")
                         if err_msg:
                             print(f"[red]{err_msg}[/red]")
+                        print_windows_mount_logs()
                         # Clean up the spawned daemon so a failed mount does not leave a zombie daemon running
                         subprocess.run(["schtasks", "/run", "/tn", "accli-umount-nfs"], capture_output=True)
                         print("[yellow]Tip: Make sure Windows NFS client feature was fully enabled and the PC was restarted.[/yellow]")
@@ -2343,16 +1755,44 @@ def mount_start(
         # Fallback or standard spawn path
         try:
             if is_admin:
-                process = subprocess.Popen(
-                    args,
-                    env=env,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    creationflags=subprocess.CREATE_NO_WINDOW
-                )
-                print(f"[cyan]Waiting for NFS daemon to initialize...[/cyan]")
-                time.sleep(1.0)
-                
+                drive_root = str(mount_point_abs).rstrip("\\/") + "\\"
+                configure_windows_nfs_drive_cache(str(mount_point_abs))
+                configure_windows_explorer_drive_label(drive_root, label=project_slug)
+
+                log_file_path = Path.home() / ".accli" / "mount.log"
+                log_file_path.parent.mkdir(parents=True, exist_ok=True)
+                log_handle = None
+                try:
+                    log_handle = open(log_file_path, "a", encoding="utf-8")
+                    log_target = log_handle
+                except Exception:
+                    log_target = subprocess.DEVNULL
+
+                try:
+                    process = subprocess.Popen(
+                        args,
+                        env=env,
+                        stdout=log_target,
+                        stderr=log_target,
+                        creationflags=subprocess.CREATE_NO_WINDOW
+                    )
+                finally:
+                    if log_handle is not None:
+                        try:
+                            log_handle.close()
+                        except Exception:
+                            pass
+
+                print("[cyan]Waiting for NFS daemon to initialize...[/cyan]")
+                drive_visible = False
+                for _ in range(30):
+                    if process.poll() is not None:
+                        break
+                    if os.path.exists(drive_root):
+                        drive_visible = True
+                        break
+                    time.sleep(0.5)
+
                 # Check if process crashed on boot
                 if process.poll() is not None:
                     print(f"[bold red][ERROR] NFS daemon failed to start (exit code {process.returncode}).[/bold red]")
@@ -2360,17 +1800,19 @@ def mount_start(
                         if Path(log_file_path).exists():
                             with open(log_file_path, "r", encoding="utf-8", errors="ignore") as lf:
                                 last_lines = "".join(lf.readlines()[-15:])
-                                print("[red]Recent log output:[/red]")
-                                print(f"[dim]{last_lines.strip()}[/dim]")
+                                if last_lines.strip():
+                                    print("[red]Recent log output:[/red]")
+                                    print(f"[dim]{last_lines.strip()}[/dim]")
                     except Exception:
                         pass
                     print(f"[yellow]Please check the log file at {log_file_path} for more details.[/yellow]")
                     raise typer.Exit(1)
-                    
-                configure_windows_explorer_drive_label(str(mount_point_abs).rstrip("\\/") + "\\", label=project_slug)
+
+                if drive_visible:
+                    configure_windows_explorer_drive_label(drive_root, label=project_slug)
                 start_nfs_watcher(str(mount_point_abs), interval=30)
                 print(f"[bold green][OK] NFS mount process spawned successfully (PID: {process.pid}).[/bold green]")
-                print(f"[cyan]Use 'umount' or 'accli mount stop' to unmount the drive.[/cyan]")
+                print("[cyan]Use 'umount' or 'accli mount stop' to unmount the drive.[/cyan]")
             else:
                 # Running as standard user and Task Scheduler is either not registered or failed
                 print("[yellow]Notice: Task Scheduler gateway is not active. Falling back to dynamic UAC elevation...[/yellow]")
@@ -2406,6 +1848,7 @@ def mount_start(
                 print("[cyan]Waiting for elevated NFS daemon to initialize...[/cyan]")
                 if not wait_for_nfs_portmapper("127.0.0.1", 111, 15.0):
                     print("[bold red][ERROR] Timed out waiting for NFS daemon to bind to 127.0.0.1:111.[/bold red]")
+                    print_windows_mount_logs()
                     raise typer.Exit(1)
                 
                 # Map the network drive in the CURRENT user session (so it is visible in Explorer)
@@ -2418,6 +1861,7 @@ def mount_start(
                     print(f"[bold red][ERROR] NFS daemon spawned elevated, but failed to map drive {mount_point_abs} in user session.[/bold red]")
                     if err_msg:
                         print(f"[red]{err_msg}[/red]")
+                    print_windows_mount_logs()
                     raise typer.Exit(1)
         except Exception as e:
             if isinstance(e, typer.Exit):

@@ -1,0 +1,303 @@
+import contextlib
+import subprocess
+import sys
+import tempfile
+import types
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from accli import windows_mount
+
+
+class TestProbeMountedWindowsDrive(unittest.TestCase):
+    def test_non_empty_root_succeeds_immediately(self):
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(windows_mount.os.path, "exists", return_value=True))
+            stack.enter_context(mock.patch.object(windows_mount.os, "listdir", return_value=["data.csv"]))
+            sleep_mock = stack.enter_context(mock.patch.object(windows_mount.time, "sleep"))
+
+            ok, err = windows_mount.probe_mounted_windows_drive("W:\\", timeout_secs=5.0, poll_interval=0.5)
+
+        self.assertTrue(ok)
+        self.assertEqual(err, "")
+        sleep_mock.assert_not_called()
+
+    def test_empty_root_confirmed_after_three_clean_probes(self):
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(windows_mount.os.path, "exists", return_value=True))
+            stack.enter_context(mock.patch.object(windows_mount.os, "listdir", return_value=[]))
+            stat_mock = stack.enter_context(mock.patch.object(windows_mount.os, "stat", return_value=mock.Mock()))
+            stack.enter_context(mock.patch.object(windows_mount, "is_nfs_daemon_running", return_value=True))
+            stack.enter_context(mock.patch.object(windows_mount.time, "sleep"))
+
+            ok, err = windows_mount.probe_mounted_windows_drive("W:\\", timeout_secs=5.0, poll_interval=0.5)
+
+        self.assertTrue(ok)
+        self.assertEqual(err, "")
+        self.assertEqual(stat_mock.call_count, windows_mount.NFS_EMPTY_DRIVE_CONFIRM_PROBES)
+
+    def test_daemon_stopping_mid_probe_fails_with_clear_reason(self):
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(windows_mount.os.path, "exists", return_value=True))
+            stack.enter_context(mock.patch.object(windows_mount.os, "listdir", return_value=[]))
+            stack.enter_context(mock.patch.object(windows_mount.os, "stat", return_value=mock.Mock()))
+            stack.enter_context(mock.patch.object(windows_mount, "is_nfs_daemon_running", return_value=False))
+            stack.enter_context(mock.patch.object(windows_mount.time, "sleep"))
+
+            ok, err = windows_mount.probe_mounted_windows_drive("W:\\", timeout_secs=1.0, poll_interval=0.5)
+
+        self.assertFalse(ok)
+        self.assertIn("daemon stopped", err.lower())
+
+    def test_oserror_detail_is_preserved(self):
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(windows_mount.os.path, "exists", return_value=True))
+            stack.enter_context(
+                mock.patch.object(
+                    windows_mount.os,
+                    "listdir",
+                    side_effect=OSError("The network path was not found"),
+                )
+            )
+            stack.enter_context(mock.patch.object(windows_mount.time, "sleep"))
+
+            ok, err = windows_mount.probe_mounted_windows_drive("W:\\", timeout_secs=1.0, poll_interval=0.5)
+
+        self.assertFalse(ok)
+        self.assertIn("The network path was not found", err)
+
+
+class TestMapWindowsNetworkDrive(unittest.TestCase):
+    def _base_patches(self, stack):
+        stack.enter_context(mock.patch.object(windows_mount, "cleanup_stale_rdp_namespace_entries"))
+        stack.enter_context(mock.patch.object(windows_mount, "configure_windows_nfs_drive_cache"))
+        label_mock = stack.enter_context(mock.patch.object(windows_mount, "configure_windows_explorer_drive_label"))
+        stack.enter_context(mock.patch.object(windows_mount, "cleanup_stuck_windows_mount_processes"))
+        umount_idle_mock = stack.enter_context(mock.patch.object(windows_mount, "wait_for_nfs_umount_idle"))
+        stack.enter_context(mock.patch.object(windows_mount.time, "sleep"))
+        return label_mock, umount_idle_mock
+
+    def test_mount_uses_10s_soft_timeout_and_succeeds_on_non_empty_drive(self):
+        with contextlib.ExitStack() as stack:
+            label_mock, _ = self._base_patches(stack)
+            stack.enter_context(mock.patch.object(windows_mount, "is_nfs_daemon_running", return_value=True))
+            stack.enter_context(mock.patch.object(windows_mount, "is_tcp_port_open", return_value=True))
+            run_mock = stack.enter_context(
+                mock.patch.object(
+                    windows_mount.subprocess,
+                    "run",
+                    return_value=subprocess.CompletedProcess(args=[], returncode=0, stdout="W: is now successfully connected", stderr=""),
+                )
+            )
+            stack.enter_context(mock.patch.object(windows_mount, "probe_mounted_windows_drive", return_value=(True, "")))
+
+            ok, msg = windows_mount.map_windows_network_drive("W:", max_attempts=2, label="mykola-playground")
+
+        self.assertTrue(ok)
+        self.assertIn("successfully connected", msg)
+        mount_cmd = run_mock.call_args.args[0]
+        self.assertIn(f"timeout={windows_mount.NFS_MOUNT_SOFT_TIMEOUT_SECS}", mount_cmd)
+        self.assertIn(f"retry={windows_mount.NFS_MOUNT_RETRIES}", mount_cmd)
+        self.assertEqual(run_mock.call_args.kwargs["timeout"], windows_mount.NFS_MOUNT_CMD_TIMEOUT_SECS)
+        self.assertEqual(label_mock.call_count, 2)
+        label_mock.assert_called_with("W:\\", "mykola-playground")
+
+    def test_empty_project_mount_succeeds(self):
+        with contextlib.ExitStack() as stack:
+            self._base_patches(stack)
+            stack.enter_context(mock.patch.object(windows_mount, "is_nfs_daemon_running", return_value=True))
+            stack.enter_context(mock.patch.object(windows_mount, "is_tcp_port_open", return_value=True))
+            stack.enter_context(
+                mock.patch.object(
+                    windows_mount.subprocess,
+                    "run",
+                    return_value=subprocess.CompletedProcess(args=[], returncode=0, stdout="OK", stderr=""),
+                )
+            )
+            stack.enter_context(mock.patch.object(windows_mount.os.path, "exists", return_value=True))
+            stack.enter_context(mock.patch.object(windows_mount.os, "listdir", return_value=[]))
+            stack.enter_context(mock.patch.object(windows_mount.os, "stat", return_value=mock.Mock()))
+
+            ok, _ = windows_mount.map_windows_network_drive("W:", max_attempts=1, label="empty-proj")
+
+        self.assertTrue(ok)
+
+    def test_probe_oserror_surfaced_in_error_message(self):
+        def fake_run(cmd, **kwargs):
+            if cmd[0].endswith("mount.exe"):
+                return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="OK", stderr="")
+            if cmd[:2] == ["schtasks", "/run"]:
+                return subprocess.CompletedProcess(args=cmd, returncode=1, stdout="", stderr="Access denied")
+            return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+        with contextlib.ExitStack() as stack:
+            _, umount_idle_mock = self._base_patches(stack)
+            stack.enter_context(mock.patch.object(windows_mount, "is_nfs_daemon_running", return_value=True))
+            stack.enter_context(mock.patch.object(windows_mount, "is_tcp_port_open", return_value=True))
+            stack.enter_context(mock.patch.object(windows_mount.subprocess, "run", side_effect=fake_run))
+            stack.enter_context(
+                mock.patch.object(
+                    windows_mount,
+                    "probe_mounted_windows_drive",
+                    return_value=(False, "The semaphore timeout period has expired"),
+                )
+            )
+
+            ok, err = windows_mount.map_windows_network_drive("W:", max_attempts=1, label="mykola-playground")
+
+        self.assertFalse(ok)
+        self.assertIn("The semaphore timeout period has expired", err)
+        # Only the pre-attempt wait_for_nfs_umount_idle(max_polls=10) should run;
+        # post-failure wait_for_nfs_umount_idle(max_polls=16) must be skipped when schtasks returns 1.
+        self.assertEqual(umount_idle_mock.call_count, 1)
+        self.assertEqual(umount_idle_mock.call_args.kwargs.get("max_polls"), 10)
+
+    def test_waits_for_portmapper_when_daemon_running_but_port_closed(self):
+        with contextlib.ExitStack() as stack:
+            self._base_patches(stack)
+            stack.enter_context(mock.patch.object(windows_mount, "is_nfs_daemon_running", return_value=True))
+            stack.enter_context(mock.patch.object(windows_mount, "is_tcp_port_open", return_value=False))
+            wait_pm_mock = stack.enter_context(mock.patch.object(windows_mount, "wait_for_nfs_portmapper", return_value=True))
+            stack.enter_context(
+                mock.patch.object(
+                    windows_mount.subprocess,
+                    "run",
+                    return_value=subprocess.CompletedProcess(args=[], returncode=0, stdout="OK", stderr=""),
+                )
+            )
+            stack.enter_context(mock.patch.object(windows_mount, "probe_mounted_windows_drive", return_value=(True, "")))
+
+            ok, _ = windows_mount.map_windows_network_drive("W:", max_attempts=1, label="proj")
+
+        self.assertTrue(ok)
+        wait_pm_mock.assert_called_once_with(
+            windows_mount.NFS_PORTMAPPER_HOST,
+            windows_mount.NFS_PORTMAPPER_PORT,
+            windows_mount.NFS_PORTMAPPER_WAIT_SECS,
+        )
+
+
+class TestExplorerDriveLabel(unittest.TestCase):
+    def _make_fake_winreg_and_ctypes(self):
+        written_values = []
+        sh_events = []
+
+        class FakeKey:
+            def __init__(self, path):
+                self.path = path
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+        fake_winreg = types.SimpleNamespace(
+            HKEY_CURRENT_USER=object(),
+            KEY_SET_VALUE=0x0002,
+            REG_SZ=1,
+            CreateKeyEx=lambda root, path, reserved, access: FakeKey(path),
+            SetValueEx=lambda key, name, reserved, reg_type, value: written_values.append((key.path, name, value)),
+        )
+
+        class FakeSHChangeNotify:
+            argtypes = None
+            restype = None
+
+            def __call__(self, event_id, flags, item1, item2):
+                sh_events.append((event_id, flags, item1, item2))
+
+        fake_sh_notify = FakeSHChangeNotify()
+        fake_ctypes = types.SimpleNamespace(
+            c_long="c_long",
+            c_uint="c_uint",
+            c_wchar_p="c_wchar_p",
+            windll=types.SimpleNamespace(shell32=types.SimpleNamespace(SHChangeNotify=fake_sh_notify)),
+        )
+        return fake_winreg, fake_ctypes, written_values, sh_events, fake_sh_notify
+
+    def test_sets_registry_skips_shell_when_drive_missing_and_notifies(self):
+        fake_winreg, fake_ctypes, written_values, sh_events, fake_sh_notify = self._make_fake_winreg_and_ctypes()
+
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.dict(sys.modules, {"winreg": fake_winreg, "ctypes": fake_ctypes}))
+            stack.enter_context(mock.patch.object(windows_mount.os.path, "exists", return_value=False))
+            run_mock = stack.enter_context(mock.patch.object(windows_mount.subprocess, "run"))
+
+            windows_mount.configure_windows_explorer_drive_label("W:", label="mykola-playground")
+
+        self.assertEqual(
+            written_values,
+            [
+                ("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\MountPoints2\\##127.0.0.1#!", "_LabelFromReg", "Accelerator (mykola-playground)"),
+                ("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\MountPoints2\\##127.0.0.1#!#", "_LabelFromReg", "Accelerator (mykola-playground)"),
+            ],
+        )
+        run_mock.assert_not_called()
+        self.assertEqual([ev[0] for ev in sh_events], [0x00000100, 0x00002000])
+        self.assertEqual(fake_sh_notify.argtypes, ["c_long", "c_uint", "c_wchar_p", "c_wchar_p"])
+
+    def test_updates_live_shell_name_when_drive_exists_and_escapes_quotes(self):
+        fake_winreg, fake_ctypes, written_values, sh_events, _ = self._make_fake_winreg_and_ctypes()
+
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.dict(sys.modules, {"winreg": fake_winreg, "ctypes": fake_ctypes}))
+            stack.enter_context(mock.patch.object(windows_mount.os.path, "exists", return_value=True))
+            run_mock = stack.enter_context(
+                mock.patch.object(
+                    windows_mount.subprocess,
+                    "run",
+                    return_value=subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr=""),
+                )
+            )
+
+            windows_mount.configure_windows_explorer_drive_label("W:\\", label="o'reilly")
+
+        self.assertEqual(len(written_values), 2)
+        run_mock.assert_called_once()
+        ps_cmd = run_mock.call_args.args[0][-1]
+        self.assertIn("Shell.Application", ps_cmd)
+        self.assertIn("NameSpace('W:\\')", ps_cmd)
+        self.assertIn("$ns.Self.Name = 'Accelerator (o''reilly)'", ps_cmd)
+        self.assertEqual([ev[0] for ev in sh_events], [0x00000100, 0x00002000])
+
+
+class TestSetupHelperExtractionAndSync(unittest.TestCase):
+    def test_extract_helper_scripts_from_real_setup_ps1(self):
+        setup_path = windows_mount.locate_setup_nfs_script()
+        self.assertIsNotNone(setup_path)
+
+        mount_tpl, umount_tpl = windows_mount.extract_helper_scripts_from_setup(setup_path)
+        self.assertIsNotNone(mount_tpl)
+        self.assertIsNotNone(umount_tpl)
+
+        self.assertIn("exit $LASTEXITCODE", mount_tpl)
+        self.assertNotIn("`$LASTEXITCODE", mount_tpl)
+        self.assertIn('Stop-Process -Name "nfsclnt"', umount_tpl)
+
+    def test_sync_windows_nfs_helper_scripts_updates_existing_helpers_only(self):
+        setup_path = windows_mount.locate_setup_nfs_script()
+        mount_tpl, umount_tpl = windows_mount.extract_helper_scripts_from_setup(setup_path)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg_dir = Path(tmpdir)
+            mount_helper = cfg_dir / "run-mount-helper.ps1"
+            umount_helper = cfg_dir / "run-umount-helper.ps1"
+            mount_helper.write_text("# stale mount helper\n", encoding="utf-8")
+            umount_helper.write_text("# stale umount helper\n", encoding="utf-8")
+
+            windows_mount.sync_windows_nfs_helper_scripts(config_dir=cfg_dir)
+
+            self.assertEqual(mount_helper.read_text(encoding="utf-8"), mount_tpl)
+            self.assertEqual(umount_helper.read_text(encoding="utf-8"), umount_tpl)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg_dir = Path(tmpdir)
+            windows_mount.sync_windows_nfs_helper_scripts(config_dir=cfg_dir)
+            self.assertFalse((cfg_dir / "run-mount-helper.ps1").exists())
+            self.assertFalse((cfg_dir / "run-umount-helper.ps1").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()
