@@ -9,6 +9,8 @@ and ask the user to run ``accli cache clear``.
 Each server gets its own cache folder, used as HF_XET_CACHE by ``copy`` and ``mount start``,
 so clearing it never touches other Hugging Face tools or other servers.
 """
+from __future__ import annotations
+
 import base64
 import json
 import os

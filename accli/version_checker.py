@@ -19,17 +19,32 @@ def get_upgrade_instruction() -> str:
 
 def parse_version(ver_str: str):
     """
-    Parse a version string (e.g. 'v2.0.15' or '2.0.14') into a tuple of ints
-    ignoring leading 'v'. Extra alphanumeric parts are preserved for comparison.
+    Parse a version string (e.g. 'v2.0.15', '2.0.14', or '2.3.1rc1') into a type-safe
+    comparable tuple ignoring a leading 'v'. Final releases sort after prereleases.
     """
-    clean_str = ver_str.lstrip("v").strip()
-    parts = []
-    for item in re.split(r'[-.+_]', clean_str):
-        if item.isdigit():
-            parts.append(int(item))
+    clean_str = ver_str.lstrip("vV").strip()
+    release_parts = []
+    pre_parts = []
+    in_pre = False
+    for token in re.split(r'[-.+_]', clean_str):
+        if not token:
+            continue
+        if not in_pre and token.isdigit():
+            release_parts.append(int(token))
         else:
-            parts.append(item)
-    return tuple(parts)
+            if not in_pre:
+                leading_match = re.match(r'^(\d+)(.+)$', token)
+                if leading_match:
+                    release_parts.append(int(leading_match.group(1)))
+                    token = leading_match.group(2)
+            in_pre = True
+            for sub in re.findall(r'\d+|[^\d]+', token):
+                if sub.isdigit():
+                    pre_parts.append((0, int(sub), ""))
+                else:
+                    pre_parts.append((1, 0, sub.lower()))
+    is_final = 1 if not pre_parts else 0
+    return (tuple(release_parts), is_final, tuple(pre_parts))
 
 def check_for_updates(package_name: str = "accli", current_version: str = VERSION, timeout: float = 2.0):
     """

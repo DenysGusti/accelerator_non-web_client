@@ -274,6 +274,7 @@ class TestSetupHelperExtractionAndSync(unittest.TestCase):
 
         self.assertIn("exit $LASTEXITCODE", mount_tpl)
         self.assertNotIn("`$LASTEXITCODE", mount_tpl)
+        self.assertIn("$cfg.xet_cache_dir", mount_tpl)
         self.assertIn('Stop-Process -Name "nfsclnt"', umount_tpl)
 
     def test_sync_windows_nfs_helper_scripts_updates_existing_helpers_only(self):
@@ -297,6 +298,42 @@ class TestSetupHelperExtractionAndSync(unittest.TestCase):
             windows_mount.sync_windows_nfs_helper_scripts(config_dir=cfg_dir)
             self.assertFalse((cfg_dir / "run-mount-helper.ps1").exists())
             self.assertFalse((cfg_dir / "run-umount-helper.ps1").exists())
+
+
+class TestLogDecodingAndAuditFixes(unittest.TestCase):
+    def test_read_windows_log_text_handles_utf16le_and_utf8(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            utf16_log = Path(tmpdir) / "mount.log"
+            utf16_log.write_bytes("2026-11-28 INFO NFS mount active\r\n".encode("utf-16"))
+            decoded = windows_mount.read_windows_log_text(utf16_log)
+            self.assertIn("NFS mount active", decoded)
+            self.assertNotIn("\x00", decoded)
+
+            utf8_log = Path(tmpdir) / "mount_utf8.log"
+            utf8_log.write_bytes(b"\xef\xbb\xbfINFO hello utf8\n")
+            self.assertEqual(windows_mount.read_windows_log_text(utf8_log), "INFO hello utf8\n")
+
+    def test_parse_version_handles_prereleases_and_mixed_types(self):
+        from accli.version_checker import parse_version
+
+        self.assertLess(parse_version("v2.3.0"), parse_version("2.3.1rc1"))
+        self.assertLess(parse_version("2.3.1rc1"), parse_version("2.3.1rc2"))
+        self.assertLess(parse_version("2.3.1rc2"), parse_version("v2.3.1"))
+        self.assertLess(parse_version("2.3.1-beta.1"), parse_version("2.3.1-beta.2"))
+        self.assertLess(parse_version("2.3.1-beta.2"), parse_version("2.3.1"))
+        self.assertLess(parse_version("2.3.1a1"), parse_version("2.3.1b1"))
+        self.assertLess(parse_version("2.3.1b1"), parse_version("2.3.1.1"))
+
+    def test_token_getters_return_none_on_empty_db(self):
+        from accli import token as token_mod
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            empty_db = str(Path(tmpdir) / "data.json")
+            with mock.patch.object(token_mod, "get_db_path", return_value=empty_db):
+                self.assertIsNone(token_mod.get_token())
+                self.assertIsNone(token_mod.get_github_app_token())
+                self.assertIsNone(token_mod.get_project_slug())
+                self.assertIsNone(token_mod.get_server_url())
 
 
 if __name__ == "__main__":

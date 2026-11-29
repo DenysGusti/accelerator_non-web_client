@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import os
 import threading
 import time
@@ -40,36 +42,35 @@ def get_db_path():
 
 def save_token_details(token, server_url, webcli_url):
     db_path = get_db_path()
-    db = TinyDB(db_path)
-
-    if len(db) > 0:
-        doc = next(iter(db))
-        doc_id = doc.doc_id
-        db.update({
-            'token': token,
-            'server_url': server_url,
-            'webcli_url': webcli_url
-        }, doc_ids=[doc_id])
-        for extra in list(db):
-            if extra.doc_id != doc_id:
-                db.remove(doc_ids=[extra.doc_id])
-    else:
-        db.insert({
-            'token': token,
-            'server_url': server_url,
-            'webcli_url': webcli_url
-        })
+    with TinyDB(db_path) as db:
+        if len(db) > 0:
+            doc = next(iter(db))
+            doc_id = doc.doc_id
+            db.update({
+                'token': token,
+                'server_url': server_url,
+                'webcli_url': webcli_url
+            }, doc_ids=[doc_id])
+            for extra in list(db):
+                if extra.doc_id != doc_id:
+                    db.remove(doc_ids=[extra.doc_id])
+        else:
+            db.insert({
+                'token': token,
+                'server_url': server_url,
+                'webcli_url': webcli_url
+            })
 
 
 def get_token():
     db_path = get_db_path()
 
-    db = TinyDB(db_path)
-
-    for item in db:
-        token = item.get('token')
-        if token:
-            break
+    token = None
+    with TinyDB(db_path) as db:
+        for item in db:
+            token = item.get('token')
+            if token:
+                break
 
     if not token:
         print("Token does not exists. Please login.")
@@ -102,8 +103,8 @@ def exchange_refresh_token(project_slug: str) -> tuple[str, str, int]:
                 return _cached_cas_token, _cached_access_token, _cached_expires_at
 
         db_path = get_db_path()
-        db = TinyDB(db_path)
-        item = next(iter(db), {})
+        with TinyDB(db_path) as db:
+            item = next(iter(db), {})
         refresh_token = item.get('token')
         server_url = item.get('server_url', "https://accelerator.iiasa.ac.at")
         webcli_url = item.get('webcli_url', "https://accelerator.iiasa.ac.at")
@@ -166,12 +167,12 @@ def get_access_token() -> str:
 def get_github_app_token():
     db_path = get_db_path()
 
-    db = TinyDB(db_path)
-
-    for item in db:
-        token = item.get('github_app_token')
-        if token:
-            break
+    token = None
+    with TinyDB(db_path) as db:
+        for item in db:
+            token = item.get('github_app_token')
+            if token:
+                break
 
     if not token:
         print("Github app token does not exists.")
@@ -180,33 +181,33 @@ def get_github_app_token():
 
 def set_github_app_token(github_app_token):
     db_path = get_db_path()
-    db = TinyDB(db_path)
-    if len(db) > 0:
-        doc = next(iter(db))
-        db.update({'github_app_token': github_app_token}, doc_ids=[doc.doc_id])
-    else:
-        db.insert({'github_app_token': github_app_token})
+    with TinyDB(db_path) as db:
+        if len(db) > 0:
+            doc = next(iter(db))
+            db.update({'github_app_token': github_app_token}, doc_ids=[doc.doc_id])
+        else:
+            db.insert({'github_app_token': github_app_token})
 
 
 def set_project_slug(project_slug):
     db_path = get_db_path()
-    db = TinyDB(db_path)
-    if len(db) > 0:
-        doc = next(iter(db))
-        db.update({'project_slug': project_slug}, doc_ids=[doc.doc_id])
-    else:
-        db.insert({'project_slug': project_slug})
+    with TinyDB(db_path) as db:
+        if len(db) > 0:
+            doc = next(iter(db))
+            db.update({'project_slug': project_slug}, doc_ids=[doc.doc_id])
+        else:
+            db.insert({'project_slug': project_slug})
 
 
 def get_project_slug():
     db_path = get_db_path()
 
-    db = TinyDB(db_path)
-
-    for item in db:
-        project_slug = item.get('project_slug')
-        if project_slug:
-            break
+    project_slug = None
+    with TinyDB(db_path) as db:
+        for item in db:
+            project_slug = item.get('project_slug')
+            if project_slug:
+                break
 
     if not project_slug:
         print("project slug was not set.")
@@ -216,13 +217,12 @@ def get_project_slug():
 def get_server_url():
     db_path = get_db_path()
 
-    db = TinyDB(db_path)
-
     server_url = None  # stays None when nobody has logged in yet
-    for item in db:
-        server_url = item.get('server_url')
-        if server_url:
-            break
+    with TinyDB(db_path) as db:
+        for item in db:
+            server_url = item.get('server_url')
+            if server_url:
+                break
 
     if not server_url:
         print("Server url does not exists. Please login.")

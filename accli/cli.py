@@ -49,6 +49,7 @@ from .windows_mount import (
     stop_nfs_watcher,
     sync_windows_nfs_helper_scripts,
     wait_for_nfs_portmapper,
+    wait_for_nfs_umount_idle,
 )
 
 warnings.filterwarnings('ignore')
@@ -1383,6 +1384,7 @@ def enable_windows_nfs_features():
         # Everything else is set up already (e.g. users from before the certificate was added):
         # install just the certificate rather than re-running the whole administrator setup.
         # Always, not only on the IIASA network: the mount may outlive a network change.
+        sync_windows_nfs_helper_scripts()
         require_storage_cert(always=True)
         return
 
@@ -1429,8 +1431,10 @@ def enable_windows_nfs_features():
             print(f"[bold red]ERROR: {e}[/bold red]")
             raise typer.Exit(1)
 
-        # Build arguments for Start-Process to pass state as parameters
-        ps_params = [f'-CertPath "{temp_cert_path}"', f'-ExpectedThumbprint {storage_cert.sha1}']
+        # Build arguments for Start-Process to pass state as parameters (escape single quotes for PowerShell string literal)
+        escaped_temp_file = temp_file_path.replace("'", "''")
+        escaped_temp_cert = temp_cert_path.replace("'", "''")
+        ps_params = [f'-CertPath "{escaped_temp_cert}"', f'-ExpectedThumbprint {storage_cert.sha1}']
         if nfs_ok:
             ps_params.append("-NfsAlreadyEnabled")
         if reg_ok:
@@ -1439,7 +1443,7 @@ def enable_windows_nfs_features():
         params_str = " ".join(ps_params)
         elevate_cmd = [
             "powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command",
-            f"Start-Process powershell.exe -ArgumentList '-NoProfile -ExecutionPolicy Bypass -File \"{temp_file_path}\" {params_str}' -Verb RunAs -Wait"
+            f"Start-Process powershell.exe -ArgumentList '-NoProfile -ExecutionPolicy Bypass -File \"{escaped_temp_file}\" {params_str}' -Verb RunAs -Wait"
         ]
         
         result = subprocess.run(elevate_cmd, capture_output=True, text=True, errors="replace")
@@ -1599,8 +1603,11 @@ def mount_start(
 
     # Reads from a mount may go directly to IIASA's internal storage, now or after the computer
     # moves onto the IIASA network, so a mount always needs the certificate.
-    # (On Windows this is part of the administrator setup in enable_windows_nfs_features.)
-    if sys_name != "Windows":
+    # On Windows, run enable_windows_nfs_features() BEFORE creating C:\ProgramData\accli\cache
+    # so ProgramData ACLs are configured first for non-admin users.
+    if sys_name == "Windows":
+        enable_windows_nfs_features()
+    else:
         require_storage_cert(server_url, always=True)
 
     # Construct environment
@@ -1610,16 +1617,14 @@ def mount_start(
     env["ACC_CAS_ENDPOINT"] = f"{server_url.rstrip('/')}/api/xet-cas"
     env["ACC_TOKEN"] = token
     cache_base = Path("C:/ProgramData/accli/cache") if sys_name == "Windows" else Path.home() / ".accli" / "cache"
-    xet_cache.xet_cache_dir(server_url).mkdir(parents=True, exist_ok=True)
+    server_xet_cache_dir = xet_cache.xet_cache_dir(server_url)
+    server_xet_cache_dir.mkdir(parents=True, exist_ok=True)
     (cache_base / "hf-mount").mkdir(parents=True, exist_ok=True)
-    env["HF_XET_CACHE"] = str(xet_cache.xet_cache_dir(server_url))
+    env["HF_XET_CACHE"] = str(server_xet_cache_dir)
     env["HF_HOME"] = str(cache_base)
     env["XDG_CACHE_HOME"] = str(cache_base)
 
     if sys_name == "Windows":
-        # Enable Windows NFS Client features if needed
-        enable_windows_nfs_features()
-        
         hf_mount_bin = mount_downloader.get_binary_path("hf-mount-nfs")
         if not hf_mount_bin.is_file():
             import shutil
@@ -1676,7 +1681,13 @@ def mount_start(
                 try:
                     import shutil
                     import sys
-                    if not target_bin.is_file() or target_bin.stat().st_size != hf_mount_bin.stat().st_size:
+                    src_stat = hf_mount_bin.stat()
+                    needs_copy = (
+                        not target_bin.is_file()
+                        or target_bin.stat().st_size != src_stat.st_size
+                        or int(target_bin.stat().st_mtime) != int(src_stat.st_mtime)
+                    )
+                    if needs_copy:
                         shutil.copy2(hf_mount_bin, target_bin)
                     
                     # Copy MSVC runtime DLLs to ProgramData so SYSTEM user can find them when running as a background task
@@ -1706,6 +1717,7 @@ def mount_start(
                     "mount_point": str(mount_point_abs),
                     "hf_mount_bin": str(target_bin),
                     "db_path": db_path,
+                    "xet_cache_dir": str(server_xet_cache_dir),
                     "overlay": overlay,
                     "read_only": read_only,
                     "skip_auto_mount": True  # Force daemon only, we will map the drive letter in the user session!
@@ -1945,17 +1957,17 @@ def mount_stop(
                     pass
             print(f"[cyan]No mount point specified. Selected active mount point from config: [bold white]{mount_point_abs}[/bold white][/cyan]")
         else:
-            mount_point_str = str(mount_point)
-            if not re.match(r"^[a-zA-Z]:/?\\?$", mount_point_str):
+            mount_point_str = str(mount_point).strip()
+            if not re.match(r"^[a-zA-Z]:?[\\/]*$", mount_point_str):
                 print(f"[bold red]ERROR: Invalid Windows drive letter provided: '{mount_point_str}'.[/bold red]")
-                print(f"[yellow]On Windows, the mount point must be a valid drive letter (e.g., 'W:').[/yellow]")
+                print("[yellow]On Windows, the mount point must be a valid drive letter (e.g., 'W:').[/yellow]")
                 raise typer.Exit(1)
             
             mount_point_abs = Path(mount_point_str[0].upper() + ":")
             
-            # Validate against active config to prevent stopping the wrong mount
+            # Validate against active config to prevent stopping the wrong mount when a daemon is active
             config_file = Path("C:/ProgramData/accli/mount_config.json")
-            if config_file.is_file():
+            if config_file.is_file() and is_nfs_daemon_running() and not is_windows_drive_mapped(str(mount_point_abs)):
                 try:
                     import json
                     cfg = json.loads(config_file.read_text(encoding="utf-8"))
@@ -1980,11 +1992,7 @@ def mount_stop(
             mount_point_abs = Path.home() / "accelerator" / "mnt" / project_slug
             print(f"[cyan]No mount point specified. Selected default directory: [bold white]{mount_point_abs}[/bold white][/cyan]")
         else:
-            mount_point_str = str(mount_point).strip()
-            if sys_name == "Windows" and re.match(r"^[a-zA-Z]:?[\\/]*$", mount_point_str):
-                mount_point_abs = Path(f"{mount_point_str[0].upper()}:")
-            else:
-                mount_point_abs = mount_point.resolve()
+            mount_point_abs = mount_point.resolve()
 
     if sys_name == "Windows":
         target_str = str(mount_point_abs).rstrip("\\/")
@@ -2058,12 +2066,7 @@ def mount_stop(
                 time.sleep(0.5)
 
             # Wait for accli-umount-nfs to finish restarting NfsRdr/NfsClnt
-            for _ in range(16):
-                umount_check = subprocess.run(["schtasks", "/query", "/tn", "accli-umount-nfs"], capture_output=True, text=True, errors="replace")
-                clnt_check = subprocess.run(["sc.exe", "query", "NfsClnt"], capture_output=True, text=True, errors="replace")
-                if (not umount_check.stdout or "Running" not in umount_check.stdout) and (clnt_check.stdout and "RUNNING" in clnt_check.stdout):
-                    break
-                time.sleep(0.5)
+            wait_for_nfs_umount_idle(max_polls=16)
 
             # Wait until drive letter is released from Windows namespace
             for _ in range(10):
@@ -2095,7 +2098,8 @@ def mount_stop(
                 ps_command = (
                     "Start-Process powershell.exe -ArgumentList '-NoProfile -ExecutionPolicy Bypass -Command "
                     "\"Stop-ScheduledTask -TaskName accli-mount-nfs -ErrorAction SilentlyContinue; "
-                    "Get-CimInstance Win32_Process -Filter \\\"name=''hf-mount-nfs.exe''\\\" | Stop-Process -Force -ErrorAction SilentlyContinue\"' "
+                    "Get-CimInstance Win32_Process -Filter \\\"name=''hf-mount-nfs.exe''\\\" | "
+                    "ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }\"' "
                     "-Verb RunAs -Wait"
                 )
                 subprocess.run([
@@ -2165,11 +2169,17 @@ def mount_status(
         import subprocess
         print("[bold cyan]Active NFS mounts on Windows:[/bold cyan]")
         try:
-            # Windows 'mount' command lists active NFS mounts
+            # Windows System32 mount.exe lists active NFS mounts (avoid Git Bash/MSYS2 mount shadowing PATH)
             result = None
             if is_nfs_daemon_running():
                 try:
-                    result = subprocess.run(["mount"], capture_output=True, text=True, errors="replace", timeout=5)
+                    result = subprocess.run(
+                        ["C:\\Windows\\System32\\mount.exe"],
+                        capture_output=True,
+                        text=True,
+                        errors="replace",
+                        timeout=5,
+                    )
                 except subprocess.TimeoutExpired:
                     cleanup_stuck_windows_mount_processes()
             if result is not None and result.returncode == 0 and result.stdout and result.stdout.strip():

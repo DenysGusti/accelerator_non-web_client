@@ -101,9 +101,16 @@ def stop_nfs_watcher(mount_point: str) -> None:
 
     # 1. Graceful cooperative shutdown via Windows Named Event
     try:
+        kernel32.OpenEventW.argtypes = [ctypes.c_uint32, ctypes.c_bool, ctypes.c_wchar_p]
+        kernel32.OpenEventW.restype = ctypes.c_void_p
+        kernel32.SetEvent.argtypes = [ctypes.c_void_p]
+        kernel32.SetEvent.restype = ctypes.c_bool
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel32.CloseHandle.restype = ctypes.c_bool
         event_modify_state = 0x0002
         drive = Path(mount_point).drive.upper().rstrip(":")
-        evt_name = f"Local\\accli_watcher_{drive}_stop" if drive else "Local\\accli_watcher_stop"
+        tag = drive if drive else "DEFAULT"
+        evt_name = f"Local\\accli_watcher_{tag}_stop"
         h_evt = kernel32.OpenEventW(event_modify_state, False, evt_name)
         if h_evt:
             kernel32.SetEvent(h_evt)
@@ -289,13 +296,23 @@ def wait_for_nfs_umount_idle(max_polls: int = 10, poll_interval: float = 0.5) ->
 # ---------------------------------------------------------------- Diagnostics & helper scripts
 
 
+def read_windows_log_text(log_path: Path) -> str:
+    """Read a Windows log file that may be UTF-16LE (PowerShell 5.1 redirection) or UTF-8."""
+    raw = log_path.read_bytes()
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return raw.decode("utf-16", errors="replace")
+    if b"\x00" in raw[:64]:
+        return raw.decode("utf-16-le", errors="replace").lstrip("\ufeff")
+    return raw.decode("utf-8-sig", errors="replace")
+
+
 def print_windows_mount_logs(max_lines: int = 15, config_dir: Path = PROGRAM_DATA_DIR) -> None:
     """Print recent lines from ProgramData mount logs to help diagnose Windows mount failures."""
     for log_name in ("mount_err.log", "mount.log"):
         log_path = config_dir / log_name
         try:
             if log_path.is_file():
-                lines = log_path.read_text(encoding="utf-8", errors="ignore").splitlines()
+                lines = read_windows_log_text(log_path).splitlines()
                 tail = [line for line in lines[-max_lines:] if line.strip()]
                 if tail:
                     print(f"[yellow]Recent {log_path}:[/yellow]")
@@ -355,7 +372,7 @@ def sync_windows_nfs_helper_scripts(config_dir: Path = PROGRAM_DATA_DIR) -> None
         helper_path = config_dir / filename
         try:
             if helper_path.is_file():
-                existing = helper_path.read_text(encoding="utf-8", errors="ignore").replace("\r\n", "\n")
+                existing = helper_path.read_text(encoding="utf-8-sig", errors="ignore").replace("\r\n", "\n")
                 if existing != template:
                     helper_path.write_text(template, encoding="utf-8")
         except Exception:

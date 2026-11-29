@@ -133,8 +133,8 @@ def ensure_binaries(version: str = DEFAULT_VERSION, use_fuse: bool = False):
                             f.write(chunk)
                             progress.update(task, advance=len(chunk))
 
-            # Rename .part file to final destination
-            part_path.rename(dest_path)
+            # Atomically replace final destination (Path.rename raises FileExistsError on Windows)
+            part_path.replace(dest_path)
             
             # Make the binary executable (chmod +x)
             if sys_name != "Windows":
@@ -144,7 +144,10 @@ def ensure_binaries(version: str = DEFAULT_VERSION, use_fuse: bool = False):
 
         except Exception as e:
             if part_path.exists():
-                part_path.unlink()
+                try:
+                    part_path.unlink()
+                except OSError:
+                    pass
             print(f"[bold red][ERROR] Failed to download {bin_name}: {e}[/bold red]")
             raise typer.Exit(1)
 
