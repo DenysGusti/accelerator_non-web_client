@@ -161,6 +161,11 @@ try {
 # 4. Write static run-mount-helper.ps1 static helper
 Write-Host "Registering run-mount-helper script..." -ForegroundColor Cyan
 $helperScript = @'
+# Task Scheduler defaults to Below Normal priority (7); raise to Normal so the NFS filesystem daemon is not starved under 100% CPU load
+try {
+    [System.Diagnostics.Process]::GetCurrentProcess().PriorityClass = [System.Diagnostics.ProcessPriorityClass]::Normal
+} catch {}
+
 $configPath = "C:\ProgramData\accli\mount_config.json"
 if (-not (Test-Path $configPath)) {
     Write-Error "Config file not found at $configPath."
@@ -286,6 +291,7 @@ if (Get-Command Register-ScheduledTask -ErrorAction SilentlyContinue) {
         $action = New-ScheduledTaskAction -Execute $psActionPath -Argument $psActionArgs
         $principal = New-ScheduledTaskPrincipal -UserId "SYSTEM" -RunLevel Highest
         $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero)
+        $settings.Priority = 4  # Normal priority (default is 7 = Below Normal)
         
         # Unregister task if already exists to update
         Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue | Out-Null
@@ -315,6 +321,7 @@ if (Get-Command Register-ScheduledTask -ErrorAction SilentlyContinue) {
         $action = New-ScheduledTaskAction -Execute $psActionPath -Argument $psUmountActionArgs
         $principal = New-ScheduledTaskPrincipal -UserId "SYSTEM" -RunLevel Highest
         $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero)
+        $settings.Priority = 4  # Normal priority (default is 7 = Below Normal)
         
         Unregister-ScheduledTask -TaskName $umountTaskName -Confirm:$false -ErrorAction SilentlyContinue | Out-Null
         Register-ScheduledTask -TaskName $umountTaskName -Action $action -Principal $principal -Settings $settings -Force | Out-Null
