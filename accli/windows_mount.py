@@ -475,6 +475,50 @@ def _is_windows_stale_nfs_handle_error(exc: OSError) -> bool:
     return getattr(exc, "winerror", None) == 6 or exc.errno == 9
 
 
+def _windows_dir_enumeration_missing_dot_entries(dir_root: str) -> bool:
+    """
+    Return True when a raw Win32 FindFirstFileW enumeration of dir_root yields no entries at all.
+
+    A healthy directory (NFS or local, even an empty one) always enumerates '.' and '..'.
+    A stale NfsRdr V_NET_ROOT pinned to an older hf-mount-nfs.exe generation can instead
+    accept stat/lookup calls but return ERROR_FILE_NOT_FOUND for READDIR, which os.listdir()
+    reports as a perfectly valid empty directory. Returns False if the check is unavailable.
+    """
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _WIN32_FIND_DATAW(ctypes.Structure):
+            _fields_ = [
+                ("dwFileAttributes", wintypes.DWORD),
+                ("ftCreationTime", wintypes.FILETIME),
+                ("ftLastAccessTime", wintypes.FILETIME),
+                ("ftLastWriteTime", wintypes.FILETIME),
+                ("nFileSizeHigh", wintypes.DWORD),
+                ("nFileSizeLow", wintypes.DWORD),
+                ("dwReserved0", wintypes.DWORD),
+                ("dwReserved1", wintypes.DWORD),
+                ("cFileName", ctypes.c_wchar * 260),
+                ("cAlternateFileName", ctypes.c_wchar * 14),
+            ]
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.FindFirstFileW.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(_WIN32_FIND_DATAW)]
+        kernel32.FindFirstFileW.restype = wintypes.HANDLE
+        kernel32.FindClose.argtypes = [wintypes.HANDLE]
+
+        pattern = dir_root.rstrip("\\/") + "\\*"
+        data = _WIN32_FIND_DATAW()
+        handle = kernel32.FindFirstFileW(pattern, ctypes.byref(data))
+        if handle is None or handle == wintypes.HANDLE(-1).value:
+            # ERROR_FILE_NOT_FOUND (2) / ERROR_NO_MORE_FILES (18): no '.' entry -> stale enumeration
+            return ctypes.get_last_error() in (2, 18)
+        kernel32.FindClose(handle)
+        return False
+    except Exception:
+        return False
+
+
 def _broadcast_windows_drive_change(drive_root: str, arrival: bool = True) -> None:
     """
     Notify already-open Windows Explorer windows ('This PC' and the navigation pane)
@@ -624,7 +668,8 @@ def probe_mounted_windows_drive(
 
     Non-empty roots succeed immediately. A consistently accessible empty root (e.g. an empty
     project) is accepted after NFS_EMPTY_DRIVE_CONFIRM_PROBES clean probes while the daemon is alive.
-    A stale NFS filehandle (WinError 6 / errno 9) fails fast so the caller can switch loopback hosts.
+    A stale NFS filehandle (WinError 6 / errno 9), or an empty root whose raw enumeration lacks the
+    '.' entry every healthy directory has, fails fast so the caller can switch loopback hosts.
     Returns (is_ready, is_stale_handle, last_error_detail).
     """
     empty_ok_count = 0
@@ -638,6 +683,13 @@ def probe_mounted_windows_drive(
                 if len(entries) > 0:
                     return True, False, ""
                 os.stat(drive_root)
+                if _windows_dir_enumeration_missing_dot_entries(drive_root):
+                    # Stale NfsRdr V_NET_ROOT can masquerade as an empty root instead of raising
+                    # WinError 6; report it as stale so the caller switches loopback aliases.
+                    return False, True, (
+                        f"directory enumeration of {drive_root} returned no '.' entry "
+                        "(stale Windows NFS kernel cache)"
+                    )
                 if is_nfs_daemon_running():
                     empty_ok_count += 1
                     last_probe_err = "drive directory was empty"

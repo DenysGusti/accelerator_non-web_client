@@ -29,6 +29,9 @@ class TestProbeMountedWindowsDrive(unittest.TestCase):
             stack.enter_context(mock.patch.object(windows_mount.os.path, "exists", return_value=True))
             stack.enter_context(mock.patch.object(windows_mount.os, "listdir", return_value=[]))
             stat_mock = stack.enter_context(mock.patch.object(windows_mount.os, "stat", return_value=mock.Mock()))
+            stack.enter_context(
+                mock.patch.object(windows_mount, "_windows_dir_enumeration_missing_dot_entries", return_value=False)
+            )
             stack.enter_context(mock.patch.object(windows_mount, "is_nfs_daemon_running", return_value=True))
             stack.enter_context(mock.patch.object(windows_mount.time, "sleep"))
 
@@ -44,6 +47,9 @@ class TestProbeMountedWindowsDrive(unittest.TestCase):
             stack.enter_context(mock.patch.object(windows_mount.os.path, "exists", return_value=True))
             stack.enter_context(mock.patch.object(windows_mount.os, "listdir", return_value=[]))
             stack.enter_context(mock.patch.object(windows_mount.os, "stat", return_value=mock.Mock()))
+            stack.enter_context(
+                mock.patch.object(windows_mount, "_windows_dir_enumeration_missing_dot_entries", return_value=False)
+            )
             stack.enter_context(mock.patch.object(windows_mount, "is_nfs_daemon_running", return_value=False))
             stack.enter_context(mock.patch.object(windows_mount.time, "sleep"))
 
@@ -85,6 +91,38 @@ class TestProbeMountedWindowsDrive(unittest.TestCase):
         self.assertTrue(stale)
         self.assertIn("The handle is invalid", err)
         sleep_mock.assert_not_called()
+
+    def test_empty_root_without_dot_entries_is_reported_stale(self):
+        # Stale NfsRdr V_NET_ROOT: stat works, os.listdir() returns [], but raw enumeration has no '.'
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(windows_mount.os.path, "exists", return_value=True))
+            stack.enter_context(mock.patch.object(windows_mount.os, "listdir", return_value=[]))
+            stack.enter_context(mock.patch.object(windows_mount.os, "stat", return_value=mock.Mock()))
+            stack.enter_context(
+                mock.patch.object(windows_mount, "_windows_dir_enumeration_missing_dot_entries", return_value=True)
+            )
+            daemon_mock = stack.enter_context(mock.patch.object(windows_mount, "is_nfs_daemon_running", return_value=True))
+            sleep_mock = stack.enter_context(mock.patch.object(windows_mount.time, "sleep"))
+
+            ok, stale, err = windows_mount.probe_mounted_windows_drive("W:\\", timeout_secs=5.0, poll_interval=0.5)
+
+        self.assertFalse(ok)
+        self.assertTrue(stale)
+        self.assertIn("stale", err.lower())
+        sleep_mock.assert_not_called()
+        daemon_mock.assert_not_called()
+
+
+class TestDirEnumerationMissingDotEntries(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "win32", "Win32 FindFirstFileW only")
+    def test_healthy_directories_are_not_flagged(self):
+        with tempfile.TemporaryDirectory() as empty_dir:
+            self.assertFalse(windows_mount._windows_dir_enumeration_missing_dot_entries(empty_dir))
+            self.assertFalse(windows_mount._windows_dir_enumeration_missing_dot_entries(empty_dir + "\\"))
+
+    def test_returns_false_when_win32_api_unavailable(self):
+        with mock.patch("ctypes.WinDLL", side_effect=OSError("no kernel32"), create=True):
+            self.assertFalse(windows_mount._windows_dir_enumeration_missing_dot_entries("W:\\"))
 
 
 class TestMapWindowsNetworkDrive(unittest.TestCase):
