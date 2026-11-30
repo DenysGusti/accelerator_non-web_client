@@ -1512,15 +1512,27 @@ def configure_windows_nfs_drive_cache(drive_str: str):
         pass
 
 
-def configure_windows_explorer_drive_label(drive_root: str, label: str = ""):
+WINDOWS_NFS_LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "localhost.")
+
+
+def _is_windows_stale_nfs_handle_error(exc: OSError) -> bool:
+    """
+    Return True when an OSError indicates Windows NfsRdr received NFS3ERR_STALE
+    (mapped to WinError 6 / errno 9 'The handle is invalid') from a pinned kernel
+    V_NET_ROOT still carrying an older hf-mount-nfs.exe filehandle generation.
+    """
+    return getattr(exc, "winerror", None) == 6 or exc.errno == 9
+
+
+def configure_windows_explorer_drive_label(drive_root: str, label: str = "", host: str = "127.0.0.1"):
     r"""
-    Set the Windows Explorer MountPoints2 label for \\127.0.0.1\! and broadcast shell notifications
+    Set the Windows Explorer MountPoints2 label for \\<host>\! and broadcast shell notifications
     so Explorer displays the project/share name instead of a generic 'Network Drive (W:)'.
     """
     display_label = f"Accelerator ({label})" if label else "Accelerator"
     try:
         import winreg
-        for subkey in ("##127.0.0.1#!", "##127.0.0.1#!#"):
+        for subkey in (f"##{host}#!", f"##{host}#!#"):
             key_path = f"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\MountPoints2\\{subkey}"
             with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, key_path, 0, winreg.KEY_SET_VALUE) as k:
                 winreg.SetValueEx(k, "_LabelFromReg", 0, winreg.REG_SZ, display_label)
@@ -1540,7 +1552,8 @@ def configure_windows_explorer_drive_label(drive_root: str, label: str = ""):
 def map_windows_network_drive(mount_point_abs, max_attempts: int, label: str = "") -> tuple[bool, str]:
     """
     Attempt to map the NFS share to the requested drive letter using mount.exe.
-    Retries with cleanup if Windows NFS client returns a transient error.
+    Retries with cleanup if Windows NFS client returns a transient error, and falls back
+    across loopback UNC host aliases if Windows NfsRdr has pinned a stale kernel V_NET_ROOT.
     """
     import subprocess
     cleanup_stale_rdp_namespace_entries()
@@ -1549,23 +1562,28 @@ def map_windows_network_drive(mount_point_abs, max_attempts: int, label: str = "
         target_str += ":"
     configure_windows_nfs_drive_cache(target_str)
 
-    mount_cmd = [
-        "C:\\Windows\\System32\\mount.exe",
-        "-o", "mtype=soft",
-        "-o", "timeout=2",
-        "-o", "retry=2",
-        "-o", "rsize=32",
-        "-o", "wsize=32",
-        "-o", "anon",
-        "-o", "nolock",
-        "\\\\127.0.0.1\\!",
-        target_str
-    ]
-
     last_err = ""
     drive_root = str(mount_point_abs).rstrip("\\/") + "\\"
-    configure_windows_explorer_drive_label(drive_root, label)
-    for attempt in range(1, max_attempts + 1):
+    host_index = 0
+    stale_hosts: set[str] = set()
+    total_attempts = max(max_attempts, len(WINDOWS_NFS_LOOPBACK_HOSTS))
+
+    for attempt in range(1, total_attempts + 1):
+        nfs_host = WINDOWS_NFS_LOOPBACK_HOSTS[host_index]
+        unc_share = f"\\\\{nfs_host}\\!"
+        mount_cmd = [
+            "C:\\Windows\\System32\\mount.exe",
+            "-o", "mtype=soft",
+            "-o", "timeout=2",
+            "-o", "retry=2",
+            "-o", "rsize=32",
+            "-o", "wsize=32",
+            "-o", "anon",
+            "-o", "nolock",
+            unc_share,
+            target_str,
+        ]
+        configure_windows_explorer_drive_label(drive_root, label, host=nfs_host)
         cleanup_stuck_windows_mount_processes()
 
         # Ensure any prior accli-umount-nfs task has finished and NfsClnt is RUNNING (prevents Network Error - 1222)
@@ -1584,22 +1602,61 @@ def map_windows_network_drive(mount_point_abs, max_attempts: int, label: str = "
         try:
             res = subprocess.run(mount_cmd, capture_output=True, text=True, errors="replace", timeout=15)
             if res.returncode == 0:
-                # Confirm drive is actually mounted and directory listing is populated and queryable
+                # Confirm drive is actually mounted and queryable
                 drive_ready = False
+                stale_handle = False
+                empty_ok_count = 0
                 for _ in range(10):
                     try:
                         if os.path.exists(drive_root):
                             entries = os.listdir(drive_root)
                             if len(entries) > 0:
                                 drive_ready = True
-                                configure_windows_explorer_drive_label(drive_root, label)
+                                configure_windows_explorer_drive_label(drive_root, label, host=nfs_host)
                                 return True, (res.stdout or "").strip()
-                    except OSError:
-                        pass
+                            empty_ok_count += 1
+                            if empty_ok_count >= 2:
+                                drive_ready = True
+                                configure_windows_explorer_drive_label(drive_root, label, host=nfs_host)
+                                return True, (res.stdout or "").strip()
+                    except OSError as exc:
+                        if _is_windows_stale_nfs_handle_error(exc):
+                            stale_handle = True
+                            break
                     time.sleep(0.5)
+
+                if stale_handle:
+                    # Windows NfsRdr is NOT_STOPPABLE and has pinned a stale V_NET_ROOT for unc_share
+                    # (from an earlier hf-mount-nfs.exe generation). Unmap the drive letter and switch
+                    # to another loopback UNC hostname so NfsRdr creates a fresh V_NET_ROOT without
+                    # restarting the healthy NFS daemon.
+                    stale_hosts.add(nfs_host)
+                    try:
+                        subprocess.run(["net", "use", target_str, "/delete", "/y"], capture_output=True, timeout=5)
+                    except subprocess.TimeoutExpired:
+                        cleanup_stuck_windows_mount_processes()
+                    next_index = next(
+                        (i for i, h in enumerate(WINDOWS_NFS_LOOPBACK_HOSTS) if h not in stale_hosts),
+                        None,
+                    )
+                    if next_index is not None:
+                        host_index = next_index
+                        next_host = WINDOWS_NFS_LOOPBACK_HOSTS[host_index]
+                        print(
+                            f"[yellow]Stale Windows NFS kernel cache detected for {unc_share}; "
+                            f"switching to \\\\{next_host}\\!...[/yellow]"
+                        )
+                        continue
+                    aliases = ", ".join(WINDOWS_NFS_LOOPBACK_HOSTS)
+                    return False, (
+                        f"Windows NFS kernel driver (NfsRdr) has pinned stale mount handles for all "
+                        f"loopback aliases ({aliases}). Close any Explorer windows or processes still "
+                        f"using {target_str} or restart Windows to clear the kernel NFS cache."
+                    )
+
                 if not drive_ready:
                     last_err = f"mount.exe reported success but drive {drive_root} was empty or not accessible"
-                    # Clean up the stale mount connection and reset NfsRdr kernel cache so next attempt can remount fresh
+                    # Clean up the stale mount connection and reset NfsClnt so next attempt can remount fresh
                     subprocess.run(["net", "use", target_str, "/delete", "/y"], capture_output=True)
                     subprocess.run(["schtasks", "/run", "/tn", "accli-umount-nfs"], capture_output=True)
                     for _ in range(16):
@@ -1620,7 +1677,7 @@ def map_windows_network_drive(mount_point_abs, max_attempts: int, label: str = "
         except Exception as e:
             last_err = str(e)
 
-        if attempt < max_attempts:
+        if attempt < total_attempts:
             # Check if daemon needs recovery
             if not is_nfs_daemon_running():
                 subprocess.run(["schtasks", "/run", "/tn", "accli-mount-nfs"], capture_output=True)
@@ -2402,10 +2459,11 @@ def mount_stop(
                 res = subprocess.run(["C:\\Windows\\System32\\umount.exe", "-f", target_str], capture_output=True, text=True, errors="replace", timeout=10)
             except subprocess.TimeoutExpired:
                 cleanup_stuck_windows_mount_processes()
-        try:
-            subprocess.run(["net", "use", "\\\\127.0.0.1\\!", "/delete", "/y"], capture_output=True, timeout=5)
-        except subprocess.TimeoutExpired:
-            cleanup_stuck_windows_mount_processes()
+        for nfs_host in WINDOWS_NFS_LOOPBACK_HOSTS:
+            try:
+                subprocess.run(["net", "use", f"\\\\{nfs_host}\\!", "/delete", "/y"], capture_output=True, timeout=5)
+            except subprocess.TimeoutExpired:
+                cleanup_stuck_windows_mount_processes()
 
         cleanup_stuck_windows_mount_processes()
 
