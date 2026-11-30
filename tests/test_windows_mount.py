@@ -264,7 +264,7 @@ class TestExplorerDriveLabel(unittest.TestCase):
             ],
         )
         run_mock.assert_not_called()
-        self.assertEqual([ev[0] for ev in sh_events], [0x00000100, 0x00002000])
+        self.assertEqual([ev[0] for ev in sh_events], [0x00002000])
         self.assertEqual(fake_sh_notify.argtypes, ["c_long", "c_uint", "c_void_p", "c_void_p"])
         broadcast_mock.assert_called_once_with("W:\\", arrival=True)
 
@@ -315,7 +315,7 @@ class TestExplorerDriveLabel(unittest.TestCase):
         self.assertIn("Shell.Application", ps_cmd)
         self.assertIn("NameSpace('W:\\')", ps_cmd)
         self.assertIn("$ns.Self.Name = 'Accelerator (o''reilly)'", ps_cmd)
-        self.assertEqual([ev[0] for ev in sh_events], [0x00000100, 0x00002000])
+        self.assertEqual([ev[0] for ev in sh_events], [0x00002000])
         broadcast_mock.assert_called_once_with("W:\\", arrival=True)
 
 
@@ -390,6 +390,111 @@ class TestLogDecodingAndAuditFixes(unittest.TestCase):
                 self.assertIsNone(token_mod.get_github_app_token())
                 self.assertIsNone(token_mod.get_project_slug())
                 self.assertIsNone(token_mod.get_server_url())
+
+
+class TestWindowsMountOrchestration(unittest.TestCase):
+    def test_load_windows_mount_config_handles_missing_valid_and_corrupt(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg_dir = Path(tmpdir)
+            self.assertIsNone(windows_mount.load_windows_mount_config(cfg_dir))
+
+            cfg_file = cfg_dir / "mount_config.json"
+            cfg_file.write_text('{"mount_point": "X:", "project_slug": "demo"}', encoding="utf-8")
+            self.assertEqual(windows_mount.load_windows_mount_config(cfg_dir)["mount_point"], "X:")
+
+            cfg_file.write_text("{not valid json", encoding="utf-8")
+            self.assertIsNone(windows_mount.load_windows_mount_config(cfg_dir))
+
+            cfg_file.write_text('["not", "a", "dict"]', encoding="utf-8")
+            self.assertIsNone(windows_mount.load_windows_mount_config(cfg_dir))
+
+    def test_resolve_windows_stop_mount_point_validates_active_config(self):
+        import typer
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg_dir = Path(tmpdir)
+            (cfg_dir / "mount_config.json").write_text('{"mount_point": "X:"}', encoding="utf-8")
+
+            # Default picks active mount from config
+            self.assertEqual(windows_mount.resolve_windows_stop_mount_point(None, config_dir=cfg_dir), Path("X:"))
+
+            # Invalid drive string raises Exit(1)
+            with self.assertRaises(typer.Exit) as ctx:
+                windows_mount.resolve_windows_stop_mount_point(Path("not_a_drive"), config_dir=cfg_dir)
+            self.assertEqual(ctx.exception.exit_code, 1)
+
+            # Mismatched drive while daemon is running raises Exit(1)
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch.object(windows_mount, "is_nfs_daemon_running", return_value=True))
+                stack.enter_context(mock.patch.object(windows_mount, "is_windows_drive_mapped", return_value=False))
+                with self.assertRaises(typer.Exit) as ctx2:
+                    windows_mount.resolve_windows_stop_mount_point(Path("W:"), config_dir=cfg_dir)
+                self.assertEqual(ctx2.exception.exit_code, 1)
+
+            # Stale config when daemon is stopped still allows unmapping requested drive
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch.object(windows_mount, "is_nfs_daemon_running", return_value=False))
+                stack.enter_context(mock.patch.object(windows_mount, "is_windows_drive_mapped", return_value=False))
+                self.assertEqual(
+                    windows_mount.resolve_windows_stop_mount_point(Path("w"), config_dir=cfg_dir),
+                    Path("W:"),
+                )
+
+    def test_uac_fallback_escapes_binary_path_and_propagates_cache_env(self):
+        with contextlib.ExitStack() as stack:
+            run_mock = stack.enter_context(
+                mock.patch.object(
+                    windows_mount.subprocess,
+                    "run",
+                    return_value=subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr=""),
+                )
+            )
+            stack.enter_context(mock.patch.object(windows_mount, "wait_for_nfs_portmapper", return_value=True))
+            stack.enter_context(mock.patch.object(windows_mount, "map_windows_network_drive", return_value=(True, "OK")))
+            stack.enter_context(mock.patch.object(windows_mount, "start_nfs_watcher"))
+
+            windows_mount._start_windows_mount_via_uac(
+                project_slug="demo",
+                mount_point_abs=Path("W:"),
+                hf_mount_bin=Path("C:/Users/o'reilly/.accli/bin/hf-mount-nfs.exe"),
+                args=["C:/Users/o'reilly/.accli/bin/hf-mount-nfs.exe", "bucket", "demo", "W:"],
+                env={
+                    "ACCELERATOR_MOUNT": "1",
+                    "HF_XET_CACHE": "C:/ProgramData/accli/cache/xet/prod",
+                    "HF_HOME": "C:/ProgramData/accli/cache",
+                    "XDG_CACHE_HOME": "C:/ProgramData/accli/cache",
+                },
+            )
+
+        ps_cmd = run_mock.call_args.args[0][-1]
+        self.assertIn("o''reilly", ps_cmd)
+        self.assertIn("$env:HF_XET_CACHE='C:/ProgramData/accli/cache/xet/prod'", ps_cmd)
+        self.assertIn("$env:HF_HOME='C:/ProgramData/accli/cache'", ps_cmd)
+        self.assertIn("$env:XDG_CACHE_HOME='C:/ProgramData/accli/cache'", ps_cmd)
+        self.assertIn("$env:HF_MOUNT_SKIP_AUTO_MOUNT='1'", ps_cmd)
+
+    def test_resolve_hf_mount_binary_cache_path_and_missing(self):
+        import typer
+        from accli import cli
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cached = Path(tmpdir) / "hf-mount"
+            cached.write_text("bin", encoding="utf-8")
+            with mock.patch.object(cli.mount_downloader, "get_binary_path", return_value=cached):
+                self.assertEqual(cli._resolve_hf_mount_binary("hf-mount"), cached)
+
+            missing = Path(tmpdir) / "missing-bin"
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch.object(cli.mount_downloader, "get_binary_path", return_value=missing))
+                stack.enter_context(mock.patch("shutil.which", return_value=str(cached)))
+                self.assertEqual(cli._resolve_hf_mount_binary("hf-mount"), cached)
+
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch.object(cli.mount_downloader, "get_binary_path", return_value=missing))
+                stack.enter_context(mock.patch("shutil.which", return_value=None))
+                with self.assertRaises(typer.Exit) as ctx:
+                    cli._resolve_hf_mount_binary("hf-mount")
+                self.assertEqual(ctx.exception.exit_code, 1)
 
 
 if __name__ == "__main__":

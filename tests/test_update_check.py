@@ -81,10 +81,10 @@ class TestUpdateCheckAllCommands(unittest.TestCase):
             patch.object(cli, "set_project_slug", lambda slug: None),
             patch.object(cli, "exchange_refresh_token", lambda slug: ("", "token", 0)),
             patch("platform.system", lambda: "Windows"),
-            patch.object(cli, "is_nfs_daemon_running", lambda: False),
-            patch.object(cli, "stop_nfs_watcher", lambda *a, **kw: None),
-            patch.object(cli, "is_windows_drive_mapped", lambda *a, **kw: False),
-            patch.object(cli, "cleanup_stuck_windows_mount_processes", lambda: None),
+            patch.object(cli.windows_mount, "is_nfs_daemon_running", lambda: False),
+            patch.object(cli.windows_mount, "stop_nfs_watcher", lambda *a, **kw: None),
+            patch.object(cli.windows_mount, "is_windows_drive_mapped", lambda *a, **kw: False),
+            patch.object(cli.windows_mount, "cleanup_stuck_windows_mount_processes", lambda: None),
         ]
         for p in self.patches:
             p.start()
