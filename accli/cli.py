@@ -1576,7 +1576,63 @@ def _is_windows_stale_nfs_handle_error(exc: OSError) -> bool:
     return getattr(exc, "winerror", None) == 6 or exc.errno == 9
 
 
-def configure_windows_explorer_drive_label(drive_root: str, label: str = "", host: str = "127.0.0.1"):
+def _broadcast_windows_drive_change(drive_root: str, arrival: bool = True) -> None:
+    """
+    Notify already-open Windows Explorer windows ('This PC' and the navigation pane)
+    immediately when a network drive is added or removed, instead of waiting for Explorer's
+    background refresh.
+    """
+    letter = drive_root.strip().rstrip(":\\/").upper()
+    if len(letter) != 1 or not letter.isalpha():
+        return
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _DEV_BROADCAST_VOLUME(ctypes.Structure):
+            _fields_ = [
+                ("dbcv_size", wintypes.DWORD),
+                ("dbcv_devicetype", wintypes.DWORD),
+                ("dbcv_reserved", wintypes.DWORD),
+                ("dbcv_unitmask", wintypes.DWORD),
+                ("dbcv_flags", wintypes.WORD),
+            ]
+
+        vol = _DEV_BROADCAST_VOLUME(
+            ctypes.sizeof(_DEV_BROADCAST_VOLUME),
+            0x00000002,  # DBT_DEVTYP_VOLUME
+            0,
+            1 << (ord(letter) - ord("A")),
+            0x0002,  # DBTF_NET
+        )
+        result = ctypes.c_size_t(0)
+        ctypes.windll.user32.SendMessageTimeoutW(
+            0xFFFF,  # HWND_BROADCAST
+            0x0219,  # WM_DEVICECHANGE
+            0x8000 if arrival else 0x8004,  # DBT_DEVICEARRIVAL / DBT_DEVICEREMOVECOMPLETE
+            ctypes.byref(vol),
+            0x0002,  # SMTO_ABORTIFHUNG
+            500,
+            ctypes.byref(result),
+        )
+    except Exception:
+        pass
+    try:
+        import ctypes
+        shell32 = ctypes.windll.shell32
+        pidl = ctypes.c_void_p()
+        # CSIDL_DRIVES (0x0011) = 'This PC'
+        if shell32.SHGetSpecialFolderLocation(None, 0x0011, ctypes.byref(pidl)) == 0 and pidl:
+            try:
+                # SHCNE_UPDATEDIR (0x00001000), SHCNF_IDLIST | SHCNF_FLUSHNOWAIT (0x2000)
+                shell32.SHChangeNotify(0x00001000, 0x2000, pidl, None)
+            finally:
+                ctypes.windll.ole32.CoTaskMemFree(pidl)
+    except Exception:
+        pass
+
+
+def configure_windows_explorer_drive_label(drive_root: str, label: str = "", host: str = "127.0.0.1", notify: bool = True):
     r"""
     Set the Windows Explorer MountPoints2 label for \\<host>\! and broadcast shell notifications
     so Explorer displays the project/share name instead of a generic 'Network Drive (W:)'.
@@ -1590,15 +1646,18 @@ def configure_windows_explorer_drive_label(drive_root: str, label: str = "", hos
                 winreg.SetValueEx(k, "_LabelFromReg", 0, winreg.REG_SZ, display_label)
     except Exception:
         pass
+    if not notify:
+        return
     try:
         import ctypes
         # SHCNE_DRIVEADD (0x00000100), SHCNE_RENAMEFOLDER (0x00020000), SHCNE_UPDATEITEM (0x00002000)
-        # SHCNF_PATHW | SHCNF_FLUSH (0x1005)
-        ctypes.windll.shell32.SHChangeNotify(0x00000100, 0x1005, drive_root, None)
-        ctypes.windll.shell32.SHChangeNotify(0x00020000, 0x1005, drive_root, None)
-        ctypes.windll.shell32.SHChangeNotify(0x00002000, 0x1005, drive_root, None)
+        # SHCNF_PATHW | SHCNF_FLUSHNOWAIT (0x2005)
+        ctypes.windll.shell32.SHChangeNotify(0x00000100, 0x2005, drive_root, None)
+        ctypes.windll.shell32.SHChangeNotify(0x00020000, 0x2005, drive_root, None)
+        ctypes.windll.shell32.SHChangeNotify(0x00002000, 0x2005, drive_root, None)
     except Exception:
         pass
+    _broadcast_windows_drive_change(drive_root, arrival=True)
 
 
 def map_windows_network_drive(mount_point_abs, max_attempts: int, label: str = "") -> tuple[bool, str]:
@@ -1642,7 +1701,7 @@ def map_windows_network_drive(mount_point_abs, max_attempts: int, label: str = "
             target_str,
         ]
         print(f"[cyan]Mapping network drive [white]{target_str}[/white] ({unc_share})...[/cyan]")
-        configure_windows_explorer_drive_label(drive_root, label, host=nfs_host)
+        configure_windows_explorer_drive_label(drive_root, label, host=nfs_host, notify=False)
         cleanup_stuck_windows_mount_processes()
 
         # Ensure any prior accli-umount-nfs task has finished and NfsClnt is RUNNING (prevents Network Error - 1222)
@@ -2599,6 +2658,7 @@ def mount_stop(
                 ], capture_output=True)
         
         if not is_windows_drive_mapped(target_str) or (res is not None and (res.returncode == 0 or (res.stdout and "successfully" in res.stdout) or (res.stderr and "successfully" in res.stderr))):
+            _broadcast_windows_drive_change(target_str + "\\", arrival=False)
             print("[bold green][OK] Mount stopped successfully.[/bold green]")
             print("[cyan]Note: If mounting again, please allow a few seconds for the Windows NFS network cache to clear.[/cyan]")
         else:
