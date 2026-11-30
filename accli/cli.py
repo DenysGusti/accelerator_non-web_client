@@ -33,6 +33,11 @@ from . import internal_certs
 from .file_filter import UploadNotConfirmed, confirm_version_control, iter_selected_files
 from .version_checker import check_for_updates, get_upgrade_instruction
 from .windows_mount import (
+    WINDOWS_NFS_LOOPBACK_HOSTS,
+    _broadcast_windows_drive_change,
+    _is_windows_stale_nfs_handle_error,
+    _load_stale_windows_nfs_hosts,
+    _save_stale_windows_nfs_hosts,
     cleanup_stale_rdp_namespace_entries,
     cleanup_stuck_windows_mount_processes,
     configure_windows_explorer_drive_label,
@@ -1769,7 +1774,7 @@ def mount_start(
             if is_admin:
                 drive_root = str(mount_point_abs).rstrip("\\/") + "\\"
                 configure_windows_nfs_drive_cache(str(mount_point_abs))
-                configure_windows_explorer_drive_label(drive_root, label=project_slug)
+                configure_windows_explorer_drive_label(drive_root, label=project_slug, notify=False)
 
                 log_file_path = Path.home() / ".accli" / "mount.log"
                 log_file_path.parent.mkdir(parents=True, exist_ok=True)
