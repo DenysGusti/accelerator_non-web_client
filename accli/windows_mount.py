@@ -479,10 +479,10 @@ def _windows_dir_enumeration_missing_dot_entries(dir_root: str) -> bool:
     """
     Return True when a raw Win32 FindFirstFileW enumeration of dir_root yields no entries at all.
 
-    A healthy directory (NFS or local, even an empty one) always enumerates '.' and '..'.
-    A stale NfsRdr V_NET_ROOT pinned to an older hf-mount-nfs.exe generation can instead
-    accept stat/lookup calls but return ERROR_FILE_NOT_FOUND for READDIR, which os.listdir()
-    reports as a perfectly valid empty directory. Returns False if the check is unavailable.
+    Healthy subdirectories and NFS exports normally enumerate '.' and '..' (or at least one entry
+    when non-empty). A stale NfsRdr V_NET_ROOT pinned to an older hf-mount-nfs.exe generation can
+    instead accept stat/lookup calls while returning ERROR_FILE_NOT_FOUND for READDIR, which
+    os.listdir() reports as an empty directory. Returns False if the Win32 check is unavailable.
     """
     try:
         import ctypes
@@ -506,13 +506,15 @@ def _windows_dir_enumeration_missing_dot_entries(dir_root: str) -> bool:
         kernel32.FindFirstFileW.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(_WIN32_FIND_DATAW)]
         kernel32.FindFirstFileW.restype = wintypes.HANDLE
         kernel32.FindClose.argtypes = [wintypes.HANDLE]
+        kernel32.FindClose.restype = wintypes.BOOL
 
         pattern = dir_root.rstrip("\\/") + "\\*"
         data = _WIN32_FIND_DATAW()
         handle = kernel32.FindFirstFileW(pattern, ctypes.byref(data))
+        last_err = ctypes.get_last_error()
         if handle is None or handle == wintypes.HANDLE(-1).value:
-            # ERROR_FILE_NOT_FOUND (2) / ERROR_NO_MORE_FILES (18): no '.' entry -> stale enumeration
-            return ctypes.get_last_error() in (2, 18)
+            # ERROR_FILE_NOT_FOUND (2) / ERROR_INVALID_HANDLE (6) / ERROR_NO_MORE_FILES (18)
+            return last_err in (2, 6, 18)
         kernel32.FindClose(handle)
         return False
     except Exception:
@@ -658,6 +660,9 @@ def configure_windows_explorer_drive_label(
 # ---------------------------------------------------------------- Drive mapping & readiness probe
 
 
+_STALE_EMPTY_ROOT_MARKER = "returned no '.' entry"
+
+
 def probe_mounted_windows_drive(
     drive_root: str,
     timeout_secs: float = NFS_DRIVE_PROBE_TIMEOUT_SECS,
@@ -668,11 +673,13 @@ def probe_mounted_windows_drive(
 
     Non-empty roots succeed immediately. A consistently accessible empty root (e.g. an empty
     project) is accepted after NFS_EMPTY_DRIVE_CONFIRM_PROBES clean probes while the daemon is alive.
-    A stale NFS filehandle (WinError 6 / errno 9), or an empty root whose raw enumeration lacks the
-    '.' entry every healthy directory has, fails fast so the caller can switch loopback hosts.
+    A stale NFS filehandle (WinError 6 / errno 9) fails fast so the caller can switch loopback
+    hosts. An empty root whose raw enumeration consistently lacks '.' / '..' entries while the
+    daemon is alive is also reported as stale after NFS_EMPTY_DRIVE_CONFIRM_PROBES probes.
     Returns (is_ready, is_stale_handle, last_error_detail).
     """
     empty_ok_count = 0
+    empty_missing_dots_count = 0
     last_probe_err = "drive path not visible in user session"
     deadline = time.monotonic() + timeout_secs
 
@@ -683,28 +690,37 @@ def probe_mounted_windows_drive(
                 if len(entries) > 0:
                     return True, False, ""
                 os.stat(drive_root)
-                if _windows_dir_enumeration_missing_dot_entries(drive_root):
-                    # Stale NfsRdr V_NET_ROOT can masquerade as an empty root instead of raising
-                    # WinError 6; report it as stale so the caller switches loopback aliases.
-                    return False, True, (
-                        f"directory enumeration of {drive_root} returned no '.' entry "
-                        "(stale Windows NFS kernel cache)"
-                    )
                 if is_nfs_daemon_running():
-                    empty_ok_count += 1
-                    last_probe_err = "drive directory was empty"
-                    if empty_ok_count >= NFS_EMPTY_DRIVE_CONFIRM_PROBES:
-                        return True, False, ""
+                    if _windows_dir_enumeration_missing_dot_entries(drive_root):
+                        # Stale NfsRdr V_NET_ROOT can masquerade as an empty root instead of raising
+                        # WinError 6; confirm across consecutive probes before switching aliases.
+                        empty_ok_count = 0
+                        empty_missing_dots_count += 1
+                        last_probe_err = (
+                            f"directory enumeration of {drive_root} {_STALE_EMPTY_ROOT_MARKER} "
+                            "(stale Windows NFS kernel cache)"
+                        )
+                        if empty_missing_dots_count >= NFS_EMPTY_DRIVE_CONFIRM_PROBES:
+                            return False, True, last_probe_err
+                    else:
+                        empty_missing_dots_count = 0
+                        empty_ok_count += 1
+                        last_probe_err = "drive directory was empty"
+                        if empty_ok_count >= NFS_EMPTY_DRIVE_CONFIRM_PROBES:
+                            return True, False, ""
                 else:
                     empty_ok_count = 0
+                    empty_missing_dots_count = 0
                     last_probe_err = "NFS daemon stopped while probing drive"
             else:
                 empty_ok_count = 0
+                empty_missing_dots_count = 0
                 last_probe_err = "drive path not visible in user session"
         except OSError as exc:
             if _is_windows_stale_nfs_handle_error(exc):
                 return False, True, str(exc)
             empty_ok_count = 0
+            empty_missing_dots_count = 0
             last_probe_err = str(exc)
 
         if time.monotonic() >= deadline:
@@ -732,6 +748,7 @@ def map_windows_network_drive(mount_point_abs, max_attempts: int, label: str = "
     # If all aliases were previously marked stale, retry from the start in case the user released handles
     if len(stale_hosts) >= len(WINDOWS_NFS_LOOPBACK_HOSTS):
         stale_hosts.clear()
+    suspected_empty_hosts: Set[str] = set()
     host_index = next(
         (i for i, h in enumerate(WINDOWS_NFS_LOOPBACK_HOSTS) if h not in stale_hosts),
         0,
@@ -778,25 +795,51 @@ def map_windows_network_drive(mount_point_abs, max_attempts: int, label: str = "
             if res.returncode == 0:
                 drive_ready, stale_handle, probe_err = probe_mounted_windows_drive(drive_root)
                 if drive_ready:
+                    if suspected_empty_hosts:
+                        # A fallback alias returned files or healthy '.' entries, confirming the
+                        # previously tried empty-root alias(es) had stale NfsRdr kernel state.
+                        stale_hosts.update(suspected_empty_hosts)
+                        _save_stale_windows_nfs_hosts(stale_hosts)
                     configure_windows_explorer_drive_label(drive_root, label, host=nfs_host)
                     return True, (res.stdout or "").strip()
 
                 if stale_handle:
+                    is_suspected_empty = _STALE_EMPTY_ROOT_MARKER in probe_err
+                    if is_suspected_empty:
+                        suspected_empty_hosts.add(nfs_host)
+                    else:
+                        # Confirmed hard stale handle (WinError 6 / errno 9): persist immediately
+                        stale_hosts.add(nfs_host)
+                        _save_stale_windows_nfs_hosts(stale_hosts)
+
+                    next_index = next(
+                        (
+                            i for i, h in enumerate(WINDOWS_NFS_LOOPBACK_HOSTS)
+                            if h not in stale_hosts and h not in suspected_empty_hosts
+                        ),
+                        None,
+                    )
+                    can_switch = next_index is not None and stale_switches < max_stale_switches
+                    if not can_switch and is_suspected_empty:
+                        # All available loopback aliases returned an accessible empty root with no
+                        # WinError 6. Accept the mounted drive as a genuinely empty project without
+                        # poisoning nfs_stale_hosts.json.
+                        print(
+                            f"[yellow]Warning: {drive_root} appears empty across all available loopback "
+                            f"aliases; accepting mount as an empty project. If files are missing, close "
+                            f"Explorer windows using {target_str} or restart Windows.[/yellow]"
+                        )
+                        configure_windows_explorer_drive_label(drive_root, label, host=nfs_host)
+                        return True, (res.stdout or "").strip()
+
                     # Windows NfsRdr is NOT_STOPPABLE and has pinned a stale V_NET_ROOT for unc_share
-                    # (from an earlier hf-mount-nfs.exe generation). Unmap the drive letter and switch
-                    # to another loopback UNC hostname so NfsRdr creates a fresh V_NET_ROOT without
-                    # restarting the healthy NFS daemon.
-                    stale_hosts.add(nfs_host)
-                    _save_stale_windows_nfs_hosts(stale_hosts)
+                    # (from an earlier hf-mount-nfs.exe generation). Unmap the drive letter so we can
+                    # switch to another loopback UNC hostname (or fail cleanly if all aliases are stale).
                     try:
                         subprocess.run(["net", "use", target_str, "/delete", "/y"], capture_output=True, timeout=5)
                     except subprocess.TimeoutExpired:
                         cleanup_stuck_windows_mount_processes()
-                    next_index = next(
-                        (i for i, h in enumerate(WINDOWS_NFS_LOOPBACK_HOSTS) if h not in stale_hosts),
-                        None,
-                    )
-                    if next_index is not None and stale_switches < max_stale_switches:
+                    if can_switch:
                         stale_switches += 1
                         host_index = next_index
                         next_host = WINDOWS_NFS_LOOPBACK_HOSTS[host_index]

@@ -124,11 +124,75 @@ class TestWindowsNfsStaleFallback(unittest.TestCase):
             self._enter_common_patches(stack, mounted_hosts, umount_calls)
             stack.enter_context(mock.patch.object(windows_mount.os, "listdir", return_value=[]))
             stack.enter_context(mock.patch.object(windows_mount.os, "stat", return_value=mock.Mock()))
+            stack.enter_context(
+                mock.patch.object(windows_mount, "_windows_dir_enumeration_missing_dot_entries", return_value=False)
+            )
             ok, _ = cli.map_windows_network_drive(Path("W:"), 5, label="empty-project")
 
         self.assertTrue(ok)
         self.assertEqual(mounted_hosts, ["\\\\127.0.0.1\\!"])
         self.assertEqual(umount_calls, [])
+
+    def test_falls_back_to_localhost_when_empty_root_lacks_dot_entries(self):
+        mounted_hosts: list[str] = []
+        umount_calls: list[list[str]] = []
+
+        def fake_listdir(_path):
+            if mounted_hosts[-1] == "\\\\127.0.0.1\\!":
+                return []
+            return ["file1.txt"]
+
+        with contextlib.ExitStack() as stack:
+            save_mock, label_mock = self._enter_common_patches(stack, mounted_hosts, umount_calls)
+            stack.enter_context(mock.patch.object(windows_mount.os, "listdir", side_effect=fake_listdir))
+            stack.enter_context(mock.patch.object(windows_mount.os, "stat", return_value=mock.Mock()))
+            stack.enter_context(
+                mock.patch.object(
+                    windows_mount,
+                    "_windows_dir_enumeration_missing_dot_entries",
+                    side_effect=lambda _root: mounted_hosts[-1] == "\\\\127.0.0.1\\!",
+                )
+            )
+            ok, _ = cli.map_windows_network_drive(Path("W:"), 5, label="mykola-playground")
+
+        self.assertTrue(ok)
+        self.assertEqual(mounted_hosts, ["\\\\127.0.0.1\\!", "\\\\localhost\\!"])
+        self.assertEqual(umount_calls, [])
+        save_mock.assert_called_with({"127.0.0.1"})
+        label_mock.assert_called_with("W:\\", "mykola-playground", host="localhost")
+
+    def test_accepts_empty_root_when_all_aliases_lack_dot_entries_without_poisoning_cache(self):
+        mounted_hosts: list[str] = []
+        umount_calls: list[list[str]] = []
+        net_use_deletes: list[list[str]] = []
+
+        base_fake_run = self._mock_subprocess_run(mounted_hosts, umount_calls)
+
+        def tracking_run(cmd, *args, **kwargs):
+            if cmd[:2] == ["net", "use"] and "/delete" in cmd:
+                net_use_deletes.append(cmd)
+            return base_fake_run(cmd, *args, **kwargs)
+
+        with contextlib.ExitStack() as stack:
+            save_mock, label_mock = self._enter_common_patches(stack, mounted_hosts, umount_calls)
+            stack.enter_context(mock.patch.object(windows_mount.subprocess, "run", side_effect=tracking_run))
+            stack.enter_context(mock.patch.object(windows_mount.os, "listdir", return_value=[]))
+            stack.enter_context(mock.patch.object(windows_mount.os, "stat", return_value=mock.Mock()))
+            stack.enter_context(
+                mock.patch.object(windows_mount, "_windows_dir_enumeration_missing_dot_entries", return_value=True)
+            )
+            ok, _ = cli.map_windows_network_drive(Path("W:"), 5, label="empty-project")
+
+        self.assertTrue(ok)
+        self.assertEqual(
+            mounted_hosts,
+            [f"\\\\{h}\\!" for h in cli.WINDOWS_NFS_LOOPBACK_HOSTS],
+        )
+        # Only unmapped before switching to the next alias; final accepted mount stays mapped.
+        self.assertEqual(len(net_use_deletes), len(cli.WINDOWS_NFS_LOOPBACK_HOSTS) - 1)
+        self.assertEqual(umount_calls, [])
+        save_mock.assert_not_called()
+        label_mock.assert_called_with("W:\\", "empty-project", host=cli.WINDOWS_NFS_LOOPBACK_HOSTS[-1])
 
 
 if __name__ == "__main__":
