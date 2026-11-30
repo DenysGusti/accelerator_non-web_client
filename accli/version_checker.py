@@ -22,10 +22,6 @@ def get_upgrade_instruction() -> str:
     return "To update, run: pip install -U accli"
 
 
-def parse_version(ver_str: str) -> Version:
-    """Parse a PEP 440 version string (e.g. 'v2.0.15', '2.3.1rc1') into a comparable Version."""
-    return Version(ver_str.strip())
-
 def check_for_updates(package_name: str = "accli", current_version: str = VERSION, timeout: float = 2.0):
     """
     Check PyPI for a newer version of the package directly (no caching).
@@ -40,11 +36,8 @@ def check_for_updates(package_name: str = "accli", current_version: str = VERSIO
             if response.status == 200:
                 data = json.loads(response.read().decode("utf-8"))
                 latest_ver_str = data.get("info", {}).get("version")
-                if latest_ver_str:
-                    curr_parsed = parse_version(current_version)
-                    latest_parsed = parse_version(latest_ver_str)
-                    if latest_parsed > curr_parsed:
-                        return True, latest_ver_str
+                if latest_ver_str and Version(latest_ver_str) > Version(current_version):
+                    return True, latest_ver_str
     except Exception:
         pass
     return False, None

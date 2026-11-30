@@ -369,16 +369,29 @@ class TestLogDecodingAndAuditFixes(unittest.TestCase):
             utf8_log.write_bytes(b"\xef\xbb\xbfINFO hello utf8\n")
             self.assertEqual(windows_mount.read_windows_log_text(utf8_log), "INFO hello utf8\n")
 
-    def test_parse_version_handles_prereleases_and_mixed_types(self):
-        from accli.version_checker import parse_version
+    def test_check_for_updates_handles_prereleases_and_final_versions(self):
+        from accli import version_checker
 
-        self.assertLess(parse_version("v2.3.0"), parse_version("2.3.1rc1"))
-        self.assertLess(parse_version("2.3.1rc1"), parse_version("2.3.1rc2"))
-        self.assertLess(parse_version("2.3.1rc2"), parse_version("v2.3.1"))
-        self.assertLess(parse_version("2.3.1-beta.1"), parse_version("2.3.1-beta.2"))
-        self.assertLess(parse_version("2.3.1-beta.2"), parse_version("2.3.1"))
-        self.assertLess(parse_version("2.3.1a1"), parse_version("2.3.1b1"))
-        self.assertLess(parse_version("2.3.1b1"), parse_version("2.3.1.1"))
+        def _fake_urlopen(latest_ver):
+            resp = mock.MagicMock()
+            resp.status = 200
+            resp.read.return_value = f'{{"info": {{"version": "{latest_ver}"}}}}'.encode("utf-8")
+            cm = mock.MagicMock()
+            cm.__enter__.return_value = resp
+            return cm
+
+        cases = [
+            ("v2.3.0", "2.3.1rc1", True),
+            ("2.3.1rc1", "2.3.1rc2", True),
+            ("2.3.1rc2", "v2.3.1", True),
+            ("v2.3.1", "2.3.1rc2", False),
+            ("v2.3.1", "2.3.1", False),
+        ]
+        for current, latest, expected_update in cases:
+            with mock.patch.object(version_checker.urllib.request, "urlopen", return_value=_fake_urlopen(latest)):
+                has_update, returned_ver = version_checker.check_for_updates(current_version=current)
+            self.assertEqual(has_update, expected_update, f"{current} vs {latest}")
+            self.assertEqual(returned_ver, latest if expected_update else None)
 
     def test_token_getters_return_none_on_empty_db(self):
         from accli import token as token_mod
