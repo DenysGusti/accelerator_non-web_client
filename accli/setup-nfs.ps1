@@ -201,7 +201,7 @@ try {
 
 # Force unified, accessible cache under C:\ProgramData\accli\cache
 $cacheDir = "C:\ProgramData\accli\cache"
-$hfXetCache = "$cacheDir\xet"
+$hfXetCache = if ($cfg.xet_cache_dir) { $cfg.xet_cache_dir } else { "$cacheDir\xet" }
 $hfMountCache = "$cacheDir\hf-mount"
 New-Item -ItemType Directory -Path $hfXetCache -Force | Out-Null
 New-Item -ItemType Directory -Path $hfMountCache -Force | Out-Null
@@ -229,8 +229,8 @@ try {
     # Run the background daemon process elevated (since task runs as SYSTEM)
     & $cfg.hf_mount_bin @mountArgs > $logFile 2> $errFile
     if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne $null) {
-        Add-Content -Path $errFile -Value "Process exited with code `$LASTEXITCODE"
-        exit `$LASTEXITCODE
+        Add-Content -Path $errFile -Value "Process exited with code $LASTEXITCODE"
+        exit $LASTEXITCODE
     }
 } catch {
     Write-Error "Failed to execute hf-mount-nfs.exe."

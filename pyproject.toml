@@ -22,6 +22,7 @@ dependencies = [
     "GitPython",
     "hf-xet==1.8.0",
     "cryptography>=3.4",     # checks storage certificates from the server before trusting them
+    "packaging>=21.0",       # PEP 440 version comparison in update checks
 ]
 classifiers = [
     "Programming Language :: Python :: 3",

@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import os
 import sys
 import time
@@ -16,10 +18,19 @@ SHCNF_PATHW = 0x0005
 SYNCHRONIZE = 0x00100000
 WAIT_OBJECT_0 = 0x00000000
 WAIT_TIMEOUT = 0x00000102
+WAIT_FAILED = 0xFFFFFFFF
 ERROR_ALREADY_EXISTS = 183
 EVENT_MODIFY_STATE = 0x0002
 
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_bool, ctypes.c_wchar_p]
+kernel32.CreateMutexW.restype = ctypes.c_void_p
+kernel32.CreateEventW.argtypes = [ctypes.c_void_p, ctypes.c_bool, ctypes.c_bool, ctypes.c_wchar_p]
+kernel32.CreateEventW.restype = ctypes.c_void_p
+kernel32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+kernel32.WaitForSingleObject.restype = ctypes.c_uint32
+kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+kernel32.CloseHandle.restype = ctypes.c_bool
 
 
 def log(msg: str):
@@ -55,6 +66,7 @@ def get_open_explorer_paths(script_path: Path, mount_point: str) -> list[str]:
             capture_output=True,
             text=True,
             errors="replace",
+            timeout=10,
             creationflags=0x08000000  # CREATE_NO_WINDOW
         )
         if res.returncode == 0 and res.stdout:
@@ -68,15 +80,18 @@ def notify_explorer(script_path: Path, mount_point: str, path_str: str, removed_
     """Notifies Windows Shell and refreshes Explorer windows for path_str."""
     log(f"Broadcasting SHChangeNotify on '{path_str}'...")
     try:
+        shell32 = ctypes.windll.shell32
+        shell32.SHChangeNotify.argtypes = [ctypes.c_long, ctypes.c_uint, ctypes.c_wchar_p, ctypes.c_wchar_p]
+        shell32.SHChangeNotify.restype = None
         if removed_dirs:
             for dname in removed_dirs:
                 child_dir = str(Path(path_str) / dname)
-                ctypes.windll.shell32.SHChangeNotify(SHCNE_RMDIR, SHCNF_PATHW, child_dir, None)
+                shell32.SHChangeNotify(SHCNE_RMDIR, SHCNF_PATHW, child_dir, None)
         if added_dirs:
             for dname in added_dirs:
                 child_dir = str(Path(path_str) / dname)
-                ctypes.windll.shell32.SHChangeNotify(SHCNE_MKDIR, SHCNF_PATHW, child_dir, None)
-        ctypes.windll.shell32.SHChangeNotify(
+                shell32.SHChangeNotify(SHCNE_MKDIR, SHCNF_PATHW, child_dir, None)
+        shell32.SHChangeNotify(
             SHCNE_UPDATEDIR,
             SHCNF_PATHW,
             path_str,
@@ -95,6 +110,7 @@ def notify_explorer(script_path: Path, mount_point: str, path_str: str, removed_
                 capture_output=True,
                 text=True,
                 errors="replace",
+                timeout=10,
                 creationflags=0x08000000  # CREATE_NO_WINDOW
             )
         except Exception as e:
@@ -178,10 +194,15 @@ def run_watcher(mount_point: str, interval: float):
     try:
         while True:
             # Sleep via WaitForSingleObject: 0% CPU, immediate wakeup on stop signal
-            wait_res = kernel32.WaitForSingleObject(stop_event, interval_ms)
-            if wait_res == WAIT_OBJECT_0:
-                log("Stop event signaled. Gracefully exiting watcher.")
-                break
+            if stop_event:
+                wait_res = kernel32.WaitForSingleObject(stop_event, interval_ms)
+                if wait_res == WAIT_OBJECT_0:
+                    log("Stop event signaled. Gracefully exiting watcher.")
+                    break
+                if wait_res == WAIT_FAILED:
+                    time.sleep(interval_ms / 1000.0)
+            else:
+                time.sleep(interval_ms / 1000.0)
 
             # If drive is unmounted or inaccessible, idle until available
             if not Path(drive_root).exists():

@@ -1,9 +1,12 @@
+from __future__ import annotations
+
+import contextlib
 import subprocess
 import unittest
 from pathlib import Path
 from unittest import mock
 
-from accli import cli
+from accli import cli, windows_mount
 
 
 def _completed(rc: int = 0, stdout: str = "", stderr: str = ""):
@@ -33,6 +36,32 @@ class TestWindowsNfsStaleFallback(unittest.TestCase):
 
         return fake_run
 
+    def _enter_common_patches(self, stack, mounted_hosts, umount_calls, stale_hosts=None):
+        stack.enter_context(
+            mock.patch.object(
+                windows_mount,
+                "_load_stale_windows_nfs_hosts",
+                return_value=set(stale_hosts) if stale_hosts else set(),
+            )
+        )
+        save_mock = stack.enter_context(mock.patch.object(windows_mount, "_save_stale_windows_nfs_hosts"))
+        stack.enter_context(mock.patch.object(windows_mount, "cleanup_stale_rdp_namespace_entries"))
+        stack.enter_context(mock.patch.object(windows_mount, "configure_windows_nfs_drive_cache"))
+        label_mock = stack.enter_context(mock.patch.object(windows_mount, "configure_windows_explorer_drive_label"))
+        stack.enter_context(mock.patch.object(windows_mount, "cleanup_stuck_windows_mount_processes"))
+        stack.enter_context(mock.patch.object(windows_mount, "is_nfs_daemon_running", return_value=True))
+        stack.enter_context(mock.patch.object(windows_mount, "is_tcp_port_open", return_value=True))
+        stack.enter_context(mock.patch.object(windows_mount.time, "sleep"))
+        stack.enter_context(
+            mock.patch.object(
+                windows_mount.subprocess,
+                "run",
+                side_effect=self._mock_subprocess_run(mounted_hosts, umount_calls),
+            )
+        )
+        stack.enter_context(mock.patch.object(windows_mount.os.path, "exists", return_value=True))
+        return save_mock, label_mock
+
     def test_falls_back_to_localhost_on_stale_v_net_root(self):
         mounted_hosts: list[str] = []
         umount_calls: list[list[str]] = []
@@ -45,19 +74,9 @@ class TestWindowsNfsStaleFallback(unittest.TestCase):
                 raise _stale_handle_error()
             return ["file1.txt"]
 
-        with (
-            mock.patch.object(cli, "_load_stale_windows_nfs_hosts", return_value=set()),
-            mock.patch.object(cli, "_save_stale_windows_nfs_hosts") as save_mock,
-            mock.patch.object(cli, "cleanup_stale_rdp_namespace_entries"),
-            mock.patch.object(cli, "configure_windows_nfs_drive_cache"),
-            mock.patch.object(cli, "configure_windows_explorer_drive_label") as label_mock,
-            mock.patch.object(cli, "cleanup_stuck_windows_mount_processes"),
-            mock.patch.object(cli, "is_nfs_daemon_running", return_value=True),
-            mock.patch.object(cli.time, "sleep"),
-            mock.patch("subprocess.run", side_effect=self._mock_subprocess_run(mounted_hosts, umount_calls)),
-            mock.patch("os.path.exists", return_value=True),
-            mock.patch("os.listdir", side_effect=fake_listdir),
-        ):
+        with contextlib.ExitStack() as stack:
+            save_mock, label_mock = self._enter_common_patches(stack, mounted_hosts, umount_calls)
+            stack.enter_context(mock.patch.object(windows_mount.os, "listdir", side_effect=fake_listdir))
             ok, _ = cli.map_windows_network_drive(Path("W:"), 5, label="mykola-playground")
 
         self.assertTrue(ok)
@@ -71,19 +90,9 @@ class TestWindowsNfsStaleFallback(unittest.TestCase):
         mounted_hosts: list[str] = []
         umount_calls: list[list[str]] = []
 
-        with (
-            mock.patch.object(cli, "_load_stale_windows_nfs_hosts", return_value={"127.0.0.1"}),
-            mock.patch.object(cli, "_save_stale_windows_nfs_hosts"),
-            mock.patch.object(cli, "cleanup_stale_rdp_namespace_entries"),
-            mock.patch.object(cli, "configure_windows_nfs_drive_cache"),
-            mock.patch.object(cli, "configure_windows_explorer_drive_label"),
-            mock.patch.object(cli, "cleanup_stuck_windows_mount_processes"),
-            mock.patch.object(cli, "is_nfs_daemon_running", return_value=True),
-            mock.patch.object(cli.time, "sleep"),
-            mock.patch("subprocess.run", side_effect=self._mock_subprocess_run(mounted_hosts, umount_calls)),
-            mock.patch("os.path.exists", return_value=True),
-            mock.patch("os.listdir", return_value=["file1.txt"]),
-        ):
+        with contextlib.ExitStack() as stack:
+            self._enter_common_patches(stack, mounted_hosts, umount_calls, stale_hosts={"127.0.0.1"})
+            stack.enter_context(mock.patch.object(windows_mount.os, "listdir", return_value=["file1.txt"]))
             ok, _ = cli.map_windows_network_drive(Path("W:"), 5, label="mykola-playground")
 
         self.assertTrue(ok)
@@ -94,19 +103,9 @@ class TestWindowsNfsStaleFallback(unittest.TestCase):
         mounted_hosts: list[str] = []
         umount_calls: list[list[str]] = []
 
-        with (
-            mock.patch.object(cli, "_load_stale_windows_nfs_hosts", return_value=set()),
-            mock.patch.object(cli, "_save_stale_windows_nfs_hosts"),
-            mock.patch.object(cli, "cleanup_stale_rdp_namespace_entries"),
-            mock.patch.object(cli, "configure_windows_nfs_drive_cache"),
-            mock.patch.object(cli, "configure_windows_explorer_drive_label"),
-            mock.patch.object(cli, "cleanup_stuck_windows_mount_processes"),
-            mock.patch.object(cli, "is_nfs_daemon_running", return_value=True),
-            mock.patch.object(cli.time, "sleep"),
-            mock.patch("subprocess.run", side_effect=self._mock_subprocess_run(mounted_hosts, umount_calls)),
-            mock.patch("os.path.exists", return_value=True),
-            mock.patch("os.listdir", side_effect=_stale_handle_error()),
-        ):
+        with contextlib.ExitStack() as stack:
+            self._enter_common_patches(stack, mounted_hosts, umount_calls)
+            stack.enter_context(mock.patch.object(windows_mount.os, "listdir", side_effect=_stale_handle_error()))
             ok, err = cli.map_windows_network_drive(Path("W:"), 5, label="mykola-playground")
 
         self.assertFalse(ok)
@@ -121,19 +120,10 @@ class TestWindowsNfsStaleFallback(unittest.TestCase):
         mounted_hosts: list[str] = []
         umount_calls: list[list[str]] = []
 
-        with (
-            mock.patch.object(cli, "_load_stale_windows_nfs_hosts", return_value=set()),
-            mock.patch.object(cli, "_save_stale_windows_nfs_hosts"),
-            mock.patch.object(cli, "cleanup_stale_rdp_namespace_entries"),
-            mock.patch.object(cli, "configure_windows_nfs_drive_cache"),
-            mock.patch.object(cli, "configure_windows_explorer_drive_label"),
-            mock.patch.object(cli, "cleanup_stuck_windows_mount_processes"),
-            mock.patch.object(cli, "is_nfs_daemon_running", return_value=True),
-            mock.patch.object(cli.time, "sleep"),
-            mock.patch("subprocess.run", side_effect=self._mock_subprocess_run(mounted_hosts, umount_calls)),
-            mock.patch("os.path.exists", return_value=True),
-            mock.patch("os.listdir", return_value=[]),
-        ):
+        with contextlib.ExitStack() as stack:
+            self._enter_common_patches(stack, mounted_hosts, umount_calls)
+            stack.enter_context(mock.patch.object(windows_mount.os, "listdir", return_value=[]))
+            stack.enter_context(mock.patch.object(windows_mount.os, "stat", return_value=mock.Mock()))
             ok, _ = cli.map_windows_network_drive(Path("W:"), 5, label="empty-project")
 
         self.assertTrue(ok)
