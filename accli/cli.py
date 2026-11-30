@@ -1515,6 +1515,58 @@ def configure_windows_nfs_drive_cache(drive_str: str):
 WINDOWS_NFS_LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "localhost.")
 
 
+def _get_windows_boot_epoch() -> int | None:
+    """Return approximate Unix epoch (seconds) of the current Windows boot, or None."""
+    try:
+        import ctypes
+        kernel32 = ctypes.windll.kernel32
+        kernel32.GetTickCount64.restype = ctypes.c_uint64
+        uptime_secs = kernel32.GetTickCount64() / 1000.0
+        return int(time.time() - uptime_secs)
+    except Exception:
+        return None
+
+
+def _stale_windows_nfs_hosts_path() -> Path:
+    return Path.home() / ".accli" / "nfs_stale_hosts.json"
+
+
+def _load_stale_windows_nfs_hosts() -> set[str]:
+    """Load loopback hosts known to have a pinned stale NfsRdr V_NET_ROOT during the current Windows boot."""
+    boot_epoch = _get_windows_boot_epoch()
+    if boot_epoch is None:
+        return set()
+    state_path = _stale_windows_nfs_hosts_path()
+    try:
+        if not state_path.is_file():
+            return set()
+        data = json.loads(state_path.read_text(encoding="utf-8"))
+        saved_boot = int(data.get("boot_epoch", 0))
+        if abs(saved_boot - boot_epoch) > 60:
+            return set()
+        hosts = data.get("stale_hosts", [])
+        return {h for h in hosts if h in WINDOWS_NFS_LOOPBACK_HOSTS}
+    except Exception:
+        return set()
+
+
+def _save_stale_windows_nfs_hosts(stale_hosts: set[str]) -> None:
+    """Persist loopback hosts known to be pinned stale for the current Windows boot."""
+    boot_epoch = _get_windows_boot_epoch()
+    if boot_epoch is None:
+        return
+    state_path = _stale_windows_nfs_hosts_path()
+    try:
+        state_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "boot_epoch": boot_epoch,
+            "stale_hosts": [h for h in WINDOWS_NFS_LOOPBACK_HOSTS if h in stale_hosts],
+        }
+        state_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    except Exception:
+        pass
+
+
 def _is_windows_stale_nfs_handle_error(exc: OSError) -> bool:
     """
     Return True when an OSError indicates Windows NfsRdr received NFS3ERR_STALE
@@ -1564,8 +1616,14 @@ def map_windows_network_drive(mount_point_abs, max_attempts: int, label: str = "
 
     last_err = ""
     drive_root = str(mount_point_abs).rstrip("\\/") + "\\"
-    host_index = 0
-    stale_hosts: set[str] = set()
+    stale_hosts: set[str] = _load_stale_windows_nfs_hosts()
+    # If all aliases were previously marked stale, retry from the start in case the user released handles
+    if len(stale_hosts) >= len(WINDOWS_NFS_LOOPBACK_HOSTS):
+        stale_hosts.clear()
+    host_index = next(
+        (i for i, h in enumerate(WINDOWS_NFS_LOOPBACK_HOSTS) if h not in stale_hosts),
+        0,
+    )
     total_attempts = max(max_attempts, len(WINDOWS_NFS_LOOPBACK_HOSTS))
 
     for attempt in range(1, total_attempts + 1):
@@ -1583,6 +1641,7 @@ def map_windows_network_drive(mount_point_abs, max_attempts: int, label: str = "
             unc_share,
             target_str,
         ]
+        print(f"[cyan]Mapping network drive [white]{target_str}[/white] ({unc_share})...[/cyan]")
         configure_windows_explorer_drive_label(drive_root, label, host=nfs_host)
         cleanup_stuck_windows_mount_processes()
 
@@ -1631,6 +1690,7 @@ def map_windows_network_drive(mount_point_abs, max_attempts: int, label: str = "
                     # to another loopback UNC hostname so NfsRdr creates a fresh V_NET_ROOT without
                     # restarting the healthy NFS daemon.
                     stale_hosts.add(nfs_host)
+                    _save_stale_windows_nfs_hosts(stale_hosts)
                     try:
                         subprocess.run(["net", "use", target_str, "/delete", "/y"], capture_output=True, timeout=5)
                     except subprocess.TimeoutExpired:

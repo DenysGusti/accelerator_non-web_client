@@ -46,6 +46,8 @@ class TestWindowsNfsStaleFallback(unittest.TestCase):
             return ["file1.txt"]
 
         with (
+            mock.patch.object(cli, "_load_stale_windows_nfs_hosts", return_value=set()),
+            mock.patch.object(cli, "_save_stale_windows_nfs_hosts") as save_mock,
             mock.patch.object(cli, "cleanup_stale_rdp_namespace_entries"),
             mock.patch.object(cli, "configure_windows_nfs_drive_cache"),
             mock.patch.object(cli, "configure_windows_explorer_drive_label") as label_mock,
@@ -62,13 +64,39 @@ class TestWindowsNfsStaleFallback(unittest.TestCase):
         self.assertEqual(mounted_hosts, ["\\\\127.0.0.1\\!", "\\\\localhost\\!"])
         self.assertEqual(listdir_calls, 2)
         self.assertEqual(umount_calls, [])
+        save_mock.assert_called_with({"127.0.0.1"})
         label_mock.assert_called_with("W:\\", "mykola-playground", host="localhost")
+
+    def test_skips_known_stale_hosts_for_current_boot(self):
+        mounted_hosts: list[str] = []
+        umount_calls: list[list[str]] = []
+
+        with (
+            mock.patch.object(cli, "_load_stale_windows_nfs_hosts", return_value={"127.0.0.1"}),
+            mock.patch.object(cli, "_save_stale_windows_nfs_hosts"),
+            mock.patch.object(cli, "cleanup_stale_rdp_namespace_entries"),
+            mock.patch.object(cli, "configure_windows_nfs_drive_cache"),
+            mock.patch.object(cli, "configure_windows_explorer_drive_label"),
+            mock.patch.object(cli, "cleanup_stuck_windows_mount_processes"),
+            mock.patch.object(cli, "is_nfs_daemon_running", return_value=True),
+            mock.patch.object(cli.time, "sleep"),
+            mock.patch("subprocess.run", side_effect=self._mock_subprocess_run(mounted_hosts, umount_calls)),
+            mock.patch("os.path.exists", return_value=True),
+            mock.patch("os.listdir", return_value=["file1.txt"]),
+        ):
+            ok, _ = cli.map_windows_network_drive(Path("W:"), 5, label="mykola-playground")
+
+        self.assertTrue(ok)
+        self.assertEqual(mounted_hosts, ["\\\\localhost\\!"])
+        self.assertEqual(umount_calls, [])
 
     def test_fails_fast_when_all_loopback_aliases_are_stale(self):
         mounted_hosts: list[str] = []
         umount_calls: list[list[str]] = []
 
         with (
+            mock.patch.object(cli, "_load_stale_windows_nfs_hosts", return_value=set()),
+            mock.patch.object(cli, "_save_stale_windows_nfs_hosts"),
             mock.patch.object(cli, "cleanup_stale_rdp_namespace_entries"),
             mock.patch.object(cli, "configure_windows_nfs_drive_cache"),
             mock.patch.object(cli, "configure_windows_explorer_drive_label"),
@@ -94,6 +122,8 @@ class TestWindowsNfsStaleFallback(unittest.TestCase):
         umount_calls: list[list[str]] = []
 
         with (
+            mock.patch.object(cli, "_load_stale_windows_nfs_hosts", return_value=set()),
+            mock.patch.object(cli, "_save_stale_windows_nfs_hosts"),
             mock.patch.object(cli, "cleanup_stale_rdp_namespace_entries"),
             mock.patch.object(cli, "configure_windows_nfs_drive_cache"),
             mock.patch.object(cli, "configure_windows_explorer_drive_label"),
