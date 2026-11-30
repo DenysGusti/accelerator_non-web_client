@@ -2306,8 +2306,10 @@ def mount_start(
                 run_res = subprocess.run(["schtasks", "/run", "/tn", "accli-mount-nfs"], capture_output=True, text=True, errors="replace")
                 if run_res.returncode == 0:
                     print("[cyan]Waiting for elevated NFS daemon to initialize...[/cyan]")
-                    if not ensure_nfs_daemon_stable(15.0):
+                    if not ensure_nfs_daemon_stable(30.0):
                         print("[bold red][ERROR] Timed out waiting for NFS daemon to bind to 127.0.0.1:111.[/bold red]")
+                        # Clean up the scheduled task so a slow-starting daemon does not linger as a zombie
+                        subprocess.run(["schtasks", "/run", "/tn", "accli-umount-nfs"], capture_output=True)
                         raise typer.Exit(1)
                     
                     # Map the network drive in the CURRENT user session (so it is visible in Explorer)
