@@ -1,15 +1,19 @@
+import json
 import os
-import re
 import sys
 import urllib.request
-import json
+
+from packaging.version import Version
+
 from ._version import VERSION
 
 RELEASES_URL = "https://github.com/iiasa/accelerator_non-web_client/releases"
 
+
 def is_standalone_binary() -> bool:
     """Returns True if running as a standalone binary (PyApp or PyInstaller executable)."""
     return getattr(sys, "frozen", False) or bool(os.environ.get("PYAPP"))
+
 
 def get_upgrade_instruction() -> str:
     """Returns the appropriate upgrade instruction based on whether running from an executable or pip."""
@@ -17,34 +21,10 @@ def get_upgrade_instruction() -> str:
         return f"Download the latest release from: {RELEASES_URL}"
     return "To update, run: pip install -U accli"
 
-def parse_version(ver_str: str):
-    """
-    Parse a version string (e.g. 'v2.0.15', '2.0.14', or '2.3.1rc1') into a type-safe
-    comparable tuple ignoring a leading 'v'. Final releases sort after prereleases.
-    """
-    clean_str = ver_str.lstrip("vV").strip()
-    release_parts = []
-    pre_parts = []
-    in_pre = False
-    for token in re.split(r'[-.+_]', clean_str):
-        if not token:
-            continue
-        if not in_pre and token.isdigit():
-            release_parts.append(int(token))
-        else:
-            if not in_pre:
-                leading_match = re.match(r'^(\d+)(.+)$', token)
-                if leading_match:
-                    release_parts.append(int(leading_match.group(1)))
-                    token = leading_match.group(2)
-            in_pre = True
-            for sub in re.findall(r'\d+|[^\d]+', token):
-                if sub.isdigit():
-                    pre_parts.append((0, int(sub), ""))
-                else:
-                    pre_parts.append((1, 0, sub.lower()))
-    is_final = 1 if not pre_parts else 0
-    return (tuple(release_parts), is_final, tuple(pre_parts))
+
+def parse_version(ver_str: str) -> Version:
+    """Parse a PEP 440 version string (e.g. 'v2.0.15', '2.3.1rc1') into a comparable Version."""
+    return Version(ver_str.strip())
 
 def check_for_updates(package_name: str = "accli", current_version: str = VERSION, timeout: float = 2.0):
     """
