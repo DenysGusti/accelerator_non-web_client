@@ -35,18 +35,96 @@ CREATE_NO_WINDOW = 0x08000000
 # ---------------------------------------------------------------- Drive discovery
 
 
-def is_windows_drive_mapped(drive: str) -> bool:
-    """Non-blocking check if a Windows drive letter is currently mapped using Win32 GetLogicalDrives()."""
+def _normalize_windows_drive_letter(drive: str) -> Optional[str]:
+    """Return a single uppercase drive letter (A-Z) or None if drive is not a drive letter."""
+    letter = drive.strip().rstrip(":\\/").upper()
+    if len(letter) == 1 and letter.isalpha():
+        return letter
+    return None
+
+
+def _get_persistent_windows_network_drive(drive: str) -> Optional[Tuple[str, str]]:
+    """
+    Return (remote_path, provider_name) if HKCU\\Network\\<letter> exists for the drive letter,
+    or None if no persistent network mapping is registered (or on non-Windows platforms).
+    """
+    letter = _normalize_windows_drive_letter(drive)
+    if letter is None:
+        return None
+    try:
+        import winreg
+
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, f"Network\\{letter}", 0, winreg.KEY_READ) as key:
+            remote_path = ""
+            provider_name = ""
+            try:
+                val, _ = winreg.QueryValueEx(key, "RemotePath")
+                if isinstance(val, str):
+                    remote_path = val
+            except OSError:
+                pass
+            try:
+                val, _ = winreg.QueryValueEx(key, "ProviderName")
+                if isinstance(val, str):
+                    provider_name = val
+            except OSError:
+                pass
+            return remote_path, provider_name
+    except OSError:
+        return None
+    except Exception:
+        return None
+
+
+def _is_persistent_loopback_nfs_drive(drive: str) -> bool:
+    """Return True if HKCU\\Network\\<letter> is a persistent accli loopback NFS mapping."""
+    info = _get_persistent_windows_network_drive(drive)
+    if info is None:
+        return False
+    remote_path, provider_name = info
+    if provider_name.strip().lower() != "nfs network":
+        return False
+    normalized_remote = remote_path.strip().rstrip("\\").lower()
+    expected_remotes = {f"\\\\{host}\\!".lower() for host in WINDOWS_NFS_LOOPBACK_HOSTS}
+    return normalized_remote in expected_remotes
+
+
+def _remove_persistent_loopback_nfs_drive_key(drive: str) -> bool:
+    """Remove a stale HKCU\\Network\\<letter> key if it belongs to a loopback NFS Network share."""
+    letter = _normalize_windows_drive_letter(drive)
+    if letter is None or not _is_persistent_loopback_nfs_drive(letter):
+        return False
+    try:
+        import winreg
+
+        winreg.DeleteKey(winreg.HKEY_CURRENT_USER, f"Network\\{letter}")
+        return True
+    except Exception:
+        return False
+
+
+def _is_windows_logical_drive_present(drive: str) -> bool:
+    """Non-blocking check if a Windows drive letter is active in Win32 GetLogicalDrives()."""
     import ctypes
 
-    letter = drive.strip().rstrip(":\\/").upper()
-    if len(letter) != 1 or not letter.isalpha():
+    letter = _normalize_windows_drive_letter(drive)
+    if letter is None:
         return os.path.exists(drive)
     try:
         bitmask = ctypes.windll.kernel32.GetLogicalDrives()
         return bool(bitmask & (1 << (ord(letter) - ord("A"))))
     except Exception:
         return os.path.exists(f"{letter}:\\")
+
+
+def is_windows_drive_mapped(drive: str) -> bool:
+    """
+    Non-blocking check if a Windows drive letter is currently mapped, including disconnected/
+    Unavailable persistent network mappings stored in HKCU\\Network\\<letter>.
+    """
+    if _is_windows_logical_drive_present(drive):
+        return True
+    return _get_persistent_windows_network_drive(drive) is not None
 
 
 def find_available_windows_drive(preferred: str) -> str:
@@ -864,8 +942,22 @@ def map_windows_network_drive(mount_point_abs, max_attempts: int, label: str = "
             else:
                 last_err = (res.stderr or res.stdout or "").strip()
                 if "85" in last_err or "already in use" in last_err.lower():
-                    # Release stale network drive letter without unmounting the daemon UNC path
-                    subprocess.run(["net", "use", target_str, "/delete", "/y"], capture_output=True)
+                    # Release stale network drive letter without unmounting the daemon UNC path.
+                    # `net use /delete` can report success while leaving an Unavailable NFS entry
+                    # behind in HKCU\Network\<letter>, so fall back to `umount.exe -f` if needed.
+                    try:
+                        subprocess.run(["net", "use", target_str, "/delete", "/y"], capture_output=True, timeout=5)
+                    except subprocess.TimeoutExpired:
+                        cleanup_stuck_windows_mount_processes()
+                    if is_windows_drive_mapped(target_str):
+                        try:
+                            subprocess.run(
+                                ["C:\\Windows\\System32\\umount.exe", "-f", target_str],
+                                capture_output=True,
+                                timeout=10,
+                            )
+                        except subprocess.TimeoutExpired:
+                            cleanup_stuck_windows_mount_processes()
                     time.sleep(1.0)
         except subprocess.TimeoutExpired:
             last_err = "mount.exe command timed out"
@@ -1520,10 +1612,11 @@ def stop_windows_mount(mount_point_abs: Path) -> None:
     # 0. Stop background NFS watcher
     stop_nfs_watcher(target_str)
 
-    # 1. Unmap the network drive in the user session using net use.
-    # If the drive is mapped in Windows but the local NFS daemon has died, briefly revive the
-    # daemon so Windows NfsRdr can complete the unmount instead of hanging indefinitely.
-    if is_windows_drive_mapped(target_str) and not is_nfs_daemon_running():
+    # 1. Unmap the network drive in the user session using net use / umount.exe.
+    # If the drive is actively mapped in Windows (GetLogicalDrives) but the local NFS daemon has
+    # died, briefly revive the daemon so Windows NfsRdr can complete the unmount instead of hanging.
+    # (Disconnected/Unavailable persistent entries in HKCU\Network\<letter> do not need a daemon.)
+    if _is_windows_logical_drive_present(target_str) and not is_nfs_daemon_running():
         try:
             subprocess.run(["schtasks", "/run", "/tn", "accli-mount-nfs"], capture_output=True, timeout=5)
             wait_for_nfs_portmapper(NFS_PORTMAPPER_HOST, NFS_PORTMAPPER_PORT, 5.0)
@@ -1535,7 +1628,10 @@ def stop_windows_mount(mount_point_abs: Path) -> None:
         res = subprocess.run(["net", "use", target_str, "/delete", "/y"], capture_output=True, text=True, errors="replace", timeout=10)
     except subprocess.TimeoutExpired:
         cleanup_stuck_windows_mount_processes()
-    if res is not None and res.returncode != 0:
+    # Windows `net use <drive> /delete /y` can exit 0 ("deleted successfully") while leaving an
+    # Unavailable persistent NFS Network mapping in HKCU\Network\<letter>, or time out (res=None).
+    # Always fall back to `umount.exe -f` whenever net use failed, timed out, or the drive is still mapped.
+    if res is None or res.returncode != 0 or is_windows_drive_mapped(target_str):
         try:
             res = subprocess.run(["C:\\Windows\\System32\\umount.exe", "-f", target_str], capture_output=True, text=True, errors="replace", timeout=10)
         except subprocess.TimeoutExpired:
@@ -1599,14 +1695,10 @@ def stop_windows_mount(mount_point_abs: Path) -> None:
             capture_output=True,
         )
 
-    unmounted_ok = not is_windows_drive_mapped(target_str) or (
-        res is not None
-        and (
-            res.returncode == 0
-            or (res.stdout and "successfully" in res.stdout)
-            or (res.stderr and "successfully" in res.stderr)
-        )
-    )
+    if not _is_windows_logical_drive_present(target_str) and _is_persistent_loopback_nfs_drive(target_str):
+        _remove_persistent_loopback_nfs_drive_key(target_str)
+
+    unmounted_ok = not is_windows_drive_mapped(target_str)
     if unmounted_ok:
         _broadcast_windows_drive_change(target_str + "\\", arrival=False)
         print("[bold green][OK] Mount stopped successfully.[/bold green]")
