@@ -994,7 +994,9 @@ def enable_windows_nfs_features(
         "    if ($LASTEXITCODE -eq 0) { $taskEnabled = $true }\n"
         "}\n"
         "\n"
-        f"$certEnabled = Test-Path 'Cert:\\LocalMachine\\Root\\{storage_cert.sha1}'\n"
+        "$certStore = New-Object System.Security.Cryptography.X509Certificates.X509Store('Root','LocalMachine')\n"
+        "$certStore.Open('ReadOnly')\n"
+        f"try {{ $certEnabled = $certStore.Certificates.Find('FindByThumbprint','{storage_cert.sha1}',$false).Count -gt 0 }} finally {{ $certStore.Close() }}\n"
         "\n"
         "Write-Output \"NFS:$nfsEnabled;REG:$regEnabled;ANON:$anonEnabled;CACHE:$cacheEnabled;TASK:$taskEnabled;CERT:$certEnabled\""
     )

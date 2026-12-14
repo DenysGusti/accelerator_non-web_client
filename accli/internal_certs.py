@@ -306,8 +306,16 @@ def _powershell(command: str) -> subprocess.CompletedProcess:
 def windows_cert_installed(cert: StorageCert | None = None) -> bool:
     """True if the certificate is in the machine-wide Root store (visible to SYSTEM and every user)."""
     sha1 = (cert or current_cert()).sha1
+    # Use .NET X509Store directly instead of the Cert:\ PSDrive, which fails to autoload in
+    # Windows PowerShell 5.1 when PSModulePath is inherited from PowerShell 7 (pwsh).
+    ps_check = (
+        "$s = New-Object System.Security.Cryptography.X509Certificates.X509Store('Root','LocalMachine'); "
+        "$s.Open('ReadOnly'); "
+        f"try {{ $s.Certificates.Find('FindByThumbprint','{sha1}',$false).Count -gt 0 }} "
+        "finally { $s.Close() }"
+    )
     try:
-        return _powershell(f"Test-Path 'Cert:\\LocalMachine\\Root\\{sha1}'").stdout.strip().lower() == "true"
+        return _powershell(ps_check).stdout.strip().lower() == "true"
     except Exception:
         return False
 
@@ -321,7 +329,10 @@ def windows_install_cert(cert: StorageCert | None = None) -> bool:
         # Quoted twice: once for the elevated PowerShell, once for the outer -ArgumentList string.
         quoted_path = str(temp_cert).replace("'", "''")
         inner = (
-            f"Import-Certificate -FilePath '{quoted_path}' -CertStoreLocation Cert:\\LocalMachine\\Root | Out-Null"
+            f"$c = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2('{quoted_path}'); "
+            "$s = New-Object System.Security.Cryptography.X509Certificates.X509Store('Root','LocalMachine'); "
+            "$s.Open('ReadWrite'); "
+            "try { $s.Add($c) } finally { $s.Close() }"
         ).replace("'", "''")
         _powershell(
             "Start-Process powershell.exe -Verb RunAs -Wait -WindowStyle Hidden "
