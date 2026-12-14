@@ -201,6 +201,35 @@ class TestMapWindowsNetworkDrive(unittest.TestCase):
             windows_mount.NFS_PORTMAPPER_WAIT_SECS,
         )
 
+    def test_stale_handle_probe_fails_fast_without_retrying_or_restarting_daemon(self):
+        commands = []
+
+        def fake_run(cmd, **kwargs):
+            commands.append(cmd)
+            return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="OK", stderr="")
+
+        with contextlib.ExitStack() as stack:
+            self._base_patches(stack)
+            stack.enter_context(mock.patch.object(windows_mount, "is_nfs_daemon_running", return_value=True))
+            stack.enter_context(mock.patch.object(windows_mount, "is_tcp_port_open", return_value=True))
+            stack.enter_context(mock.patch.object(windows_mount.subprocess, "run", side_effect=fake_run))
+            stack.enter_context(
+                mock.patch.object(
+                    windows_mount,
+                    "probe_mounted_windows_drive",
+                    return_value=(False, f"The handle is invalid ({windows_mount._STALE_HANDLE_HINT})"),
+                )
+            )
+
+            ok, err = windows_mount.map_windows_network_drive("W:", max_attempts=5, label="proj")
+
+        self.assertFalse(ok)
+        self.assertIn(windows_mount._STALE_HANDLE_HINT, err)
+        mount_cmds = [c for c in commands if c and c[0].endswith("mount.exe")]
+        self.assertEqual(len(mount_cmds), 1)
+        self.assertFalse(any(c and c[0] == "schtasks" for c in commands))
+        self.assertIn(["net", "use", "W:", "/delete", "/y"], commands)
+
 
 class TestExplorerDriveLabel(unittest.TestCase):
     def _make_fake_winreg_and_ctypes(self):
