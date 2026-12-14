@@ -124,7 +124,8 @@ class TestInstallCommands(unittest.TestCase):
 
         command = calls[0][-1]
         self.assertIn("-Verb RunAs", command)
-        self.assertIn(r"Cert:\LocalMachine\Root", command)
+        self.assertIn("X509Store", command)
+        self.assertIn("LocalMachine", command)
         # An apostrophe in the folder name is doubled once per PowerShell quoting level: ' -> ''''.
         self.assertIn("o" + "'" * 4 + "neil", command)
         self.assertIn(internal_certs.CERT_SHA1, calls[1][-1])

@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     One-time administrative configuration script to enable Windows Client for NFS and register the Task Scheduler Mount Gateway.
 .DESCRIPTION
@@ -41,8 +41,14 @@ try {
     if ($cert.Thumbprint -ne $expectedThumbprint) {
         throw "Certificate at $CertPath does not match the expected thumbprint $expectedThumbprint."
     }
-    if (-not (Test-Path "Cert:\LocalMachine\Root\$expectedThumbprint")) {
-        Import-Certificate -FilePath $CertPath -CertStoreLocation Cert:\LocalMachine\Root -ErrorAction Stop | Out-Null
+    $store = New-Object System.Security.Cryptography.X509Certificates.X509Store('Root', 'LocalMachine')
+    $store.Open('ReadWrite')
+    try {
+        if ($store.Certificates.Find('FindByThumbprint', $expectedThumbprint, $false).Count -eq 0) {
+            $store.Add($cert)
+        }
+    } finally {
+        $store.Close()
     }
     Write-Host "[OK] IIASA storage certificate installed." -ForegroundColor Green
 } catch {
@@ -214,6 +220,8 @@ $mountArgs = @(
     "--token-file", $cfg.db_path,
     "--hub-endpoint", $cfg.server_url,
     "--cache-dir", $hfMountCache,
+    "--uid", "0",
+    "--gid", "0",
     $cfg.mode,
     $cfg.project_slug,
     $cfg.mount_point

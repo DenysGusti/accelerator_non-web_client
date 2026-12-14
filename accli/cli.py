@@ -34,7 +34,6 @@ from .file_filter import UploadNotConfirmed, confirm_version_control, iter_selec
 from .version_checker import check_for_updates, get_upgrade_instruction
 from . import windows_mount
 from .windows_mount import (
-    WINDOWS_NFS_LOOPBACK_HOSTS,
     cleanup_stuck_windows_mount_processes,
     is_nfs_daemon_running,
     is_windows_drive_mapped,
