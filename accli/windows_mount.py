@@ -36,9 +36,9 @@ CREATE_NO_WINDOW = 0x08000000
 
 
 def _normalize_windows_drive_letter(drive: str) -> Optional[str]:
-    """Return a single uppercase drive letter (A-Z) or None if drive is not a drive letter."""
+    """Return a single uppercase ASCII drive letter (A-Z) or None if drive is not a drive letter."""
     letter = drive.strip().rstrip(":\\/").upper()
-    if len(letter) == 1 and letter.isalpha():
+    if len(letter) == 1 and letter.isascii() and letter.isalpha():
         return letter
     return None
 
@@ -86,7 +86,15 @@ def _is_persistent_loopback_nfs_drive(drive: str) -> bool:
         return False
     normalized_remote = remote_path.strip().rstrip("\\").lower()
     expected_remotes = {f"\\\\{host}\\!".lower() for host in WINDOWS_NFS_LOOPBACK_HOSTS}
-    return normalized_remote in expected_remotes
+    if normalized_remote in expected_remotes:
+        return True
+    # Also match per-mount IPv4 loopback hosts (127.0.0.0/8) used by hf-mount >= v0.14.0
+    return bool(
+        re.match(
+            r"^\\\\127\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\\!$",
+            normalized_remote,
+        )
+    )
 
 
 def _remove_persistent_loopback_nfs_drive_key(drive: str) -> bool:
@@ -958,6 +966,8 @@ def map_windows_network_drive(mount_point_abs, max_attempts: int, label: str = "
                             )
                         except subprocess.TimeoutExpired:
                             cleanup_stuck_windows_mount_processes()
+                    if not _is_windows_logical_drive_present(target_str) and _is_persistent_loopback_nfs_drive(target_str):
+                        _remove_persistent_loopback_nfs_drive_key(target_str)
                     time.sleep(1.0)
         except subprocess.TimeoutExpired:
             last_err = "mount.exe command timed out"
@@ -1368,6 +1378,18 @@ def _start_windows_mount_via_task(
         return False
 
 
+def _print_tail_of_log_file(log_file_path: Path, max_lines: int = 15) -> None:
+    """Print the last few non-empty lines of a Windows mount log file if present."""
+    try:
+        if log_file_path.is_file():
+            last_lines = "\n".join(read_windows_log_text(log_file_path).splitlines()[-max_lines:])
+            if last_lines.strip():
+                print("[red]Recent log output:[/red]")
+                print(f"[dim]{last_lines.strip()}[/dim]")
+    except Exception:
+        pass
+
+
 def _start_windows_mount_as_admin(
     *,
     project_slug: str,
@@ -1375,7 +1397,11 @@ def _start_windows_mount_as_admin(
     args: list,
     env: Dict[str, str],
 ) -> None:
-    """Spawn hf-mount-nfs.exe directly when already running in an elevated Administrator session."""
+    """
+    Spawn hf-mount-nfs.exe directly when already running in an elevated Administrator session,
+    and map the drive via map_windows_network_drive() so Windows uses mtype=soft instead of
+    hf-mount's default mtype=hard (which can permanently freeze Explorer on stalled RPCs).
+    """
     drive_root = str(mount_point_abs).rstrip("\\/") + "\\"
     configure_windows_nfs_drive_cache(str(mount_point_abs))
     configure_windows_explorer_drive_label(drive_root, label=project_slug, notify=False)
@@ -1389,10 +1415,13 @@ def _start_windows_mount_as_admin(
     except Exception:
         log_target = subprocess.DEVNULL
 
+    spawn_env = env.copy()
+    spawn_env["HF_MOUNT_SKIP_AUTO_MOUNT"] = "1"
+
     try:
         process = subprocess.Popen(
             args,
-            env=env,
+            env=spawn_env,
             stdout=log_target,
             stderr=log_target,
             creationflags=CREATE_NO_WINDOW,
@@ -1405,33 +1434,48 @@ def _start_windows_mount_as_admin(
                 pass
 
     print("[cyan]Waiting for NFS daemon to initialize...[/cyan]")
-    drive_visible = False
-    for _ in range(30):
-        if process.poll() is not None:
-            break
-        if os.path.exists(drive_root):
-            drive_visible = True
-            break
-        time.sleep(0.5)
+    portmapper_ready = wait_for_nfs_portmapper(
+        NFS_PORTMAPPER_HOST, NFS_PORTMAPPER_PORT, NFS_PORTMAPPER_WAIT_SECS
+    )
 
     if process.poll() is not None:
         print(f"[bold red][ERROR] NFS daemon failed to start (exit code {process.returncode}).[/bold red]")
-        try:
-            if log_file_path.is_file():
-                last_lines = "\n".join(read_windows_log_text(log_file_path).splitlines()[-15:])
-                if last_lines.strip():
-                    print("[red]Recent log output:[/red]")
-                    print(f"[dim]{last_lines.strip()}[/dim]")
-        except Exception:
-            pass
+        _print_tail_of_log_file(log_file_path)
         print(f"[yellow]Please check the log file at {log_file_path} for more details.[/yellow]")
         raise typer.Exit(1)
 
-    if drive_visible:
-        configure_windows_explorer_drive_label(drive_root, label=project_slug)
-    start_nfs_watcher(str(mount_point_abs), interval=30)
-    print(f"[bold green][OK] NFS mount process spawned successfully (PID: {process.pid}).[/bold green]")
-    print("[cyan]Use 'umount' or 'accli mount stop' to unmount the drive.[/cyan]")
+    if not portmapper_ready:
+        try:
+            process.terminate()
+        except Exception:
+            pass
+        print(
+            f"[bold red][ERROR] Timed out waiting for NFS daemon to bind to "
+            f"{NFS_PORTMAPPER_HOST}:{NFS_PORTMAPPER_PORT}.[/bold red]"
+        )
+        _print_tail_of_log_file(log_file_path)
+        print(f"[yellow]Please check the log file at {log_file_path} for more details.[/yellow]")
+        raise typer.Exit(1)
+
+    success, err_msg = map_windows_network_drive(mount_point_abs, 5, label=project_slug)
+    if success:
+        start_nfs_watcher(str(mount_point_abs), interval=30)
+        print(
+            f"[bold green][OK] NFS mount successfully mapped at [white]{mount_point_abs}[/white] "
+            f"(PID: {process.pid})![/bold green]"
+        )
+        print("[cyan]Use 'umount' or 'accli mount stop' to unmount the drive.[/cyan]")
+        return
+
+    try:
+        process.terminate()
+    except Exception:
+        pass
+    print(f"[bold red][ERROR] NFS daemon started, but failed to map drive {mount_point_abs}.[/bold red]")
+    if err_msg:
+        print(f"[red]{err_msg}[/red]")
+    _print_tail_of_log_file(log_file_path)
+    raise typer.Exit(1)
 
 
 def _start_windows_mount_via_uac(
