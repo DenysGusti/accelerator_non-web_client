@@ -153,7 +153,7 @@ def _is_stale_disconnected_loopback_nfs_drive(drive: str) -> bool:
     return not _is_windows_logical_drive_present(drive) and _is_persistent_loopback_nfs_drive(drive)
 
 
-def _cleanup_stale_disconnected_loopback_nfs_drive(drive: str) -> None:
+def _cleanup_loopback_nfs_drive_mapping(drive: str) -> None:
     """
     Best-effort cleanup of a stale accli loopback NFS mapping.
     Uses Win32 WNetCancelConnection2W (CONNECT_UPDATE_PROFILE | force) whenever the persistent
@@ -1027,7 +1027,7 @@ def map_windows_network_drive(
                             )
                         except subprocess.TimeoutExpired:
                             cleanup_stuck_windows_mount_processes()
-                    _cleanup_stale_disconnected_loopback_nfs_drive(target_str)
+                    _cleanup_loopback_nfs_drive_mapping(target_str)
                     time.sleep(1.0)
         except subprocess.TimeoutExpired:
             last_err = "mount.exe command timed out"
@@ -1338,7 +1338,7 @@ def resolve_windows_start_mount_point(
     if mount_point is None:
         try:
             drive = find_available_windows_drive("W")
-            _cleanup_stale_disconnected_loopback_nfs_drive(drive)
+            _cleanup_loopback_nfs_drive_mapping(drive)
             print(f"[cyan]No mount point specified. Selected available drive letter: [bold white]{drive}[/bold white][/cyan]")
             return Path(drive)
         except Exception as e:
@@ -1352,13 +1352,13 @@ def resolve_windows_start_mount_point(
             print(f"[yellow]Warning: Drive '{drive_letter}:' is already in use.[/yellow]")
             try:
                 fallback_drive = find_available_windows_drive("W")
-                _cleanup_stale_disconnected_loopback_nfs_drive(fallback_drive)
+                _cleanup_loopback_nfs_drive_mapping(fallback_drive)
                 print(f"[cyan]Falling back to first available drive: [bold white]{fallback_drive}[/bold white][/cyan]")
                 return Path(fallback_drive)
             except Exception as e:
                 print(f"[bold red]ERROR: Drive is in use and no alternative could be found: {e}[/bold red]")
                 raise typer.Exit(1)
-        _cleanup_stale_disconnected_loopback_nfs_drive(drive_letter)
+        _cleanup_loopback_nfs_drive_mapping(drive_letter)
         return Path(f"{drive_letter}:")
 
     return mount_point.resolve()
@@ -1810,7 +1810,7 @@ def stop_windows_mount(mount_point_abs: Path) -> None:
             capture_output=True,
         )
 
-    _cleanup_stale_disconnected_loopback_nfs_drive(target_str)
+    _cleanup_loopback_nfs_drive_mapping(target_str)
 
     unmounted_ok = not _is_windows_logical_drive_present(target_str) and not _is_persistent_loopback_nfs_drive(target_str)
     if unmounted_ok:
