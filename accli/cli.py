@@ -1394,6 +1394,7 @@ def mount_start(
             server_xet_cache_dir=server_xet_cache_dir,
             hf_mount_bin=hf_mount_bin,
             env=env,
+            binary_version=binary_version,
         )
         return
 

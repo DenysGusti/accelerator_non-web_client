@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     One-time administrative configuration script to enable Windows Client for NFS and register the Task Scheduler Mount Gateway.
 .DESCRIPTION
@@ -214,6 +214,8 @@ $mountArgs = @(
     "--token-file", $cfg.db_path,
     "--hub-endpoint", $cfg.server_url,
     "--cache-dir", $hfMountCache,
+    "--uid", "0",
+    "--gid", "0",
     $cfg.mode,
     $cfg.project_slug,
     $cfg.mount_point

@@ -860,7 +860,14 @@ class TestPersistentWindowsNfsCleanup(unittest.TestCase):
             windows_mount.NFS_PORTMAPPER_PORT,
             windows_mount.NFS_PORTMAPPER_WAIT_SECS,
         )
-        map_mock.assert_called_once_with(Path("W:"), 5, label="demo", use_scheduled_task=False)
+        map_mock.assert_called_once_with(
+            Path("W:"),
+            5,
+            label="demo",
+            use_scheduled_task=False,
+            nfs_hosts=None,
+            portmapper_host=windows_mount.NFS_PORTMAPPER_HOST,
+        )
         watcher_mock.assert_called_once_with("W:", interval=30)
         fake_proc.terminate.assert_not_called()
 
@@ -1145,6 +1152,115 @@ class TestPersistentWindowsNfsCleanup(unittest.TestCase):
         printed = " ".join(str(call.args[0]) for call in print_mock.call_args_list if call.args)
         self.assertIn("Mount stopped successfully", printed)
         self.assertIn("Non-accli persistent network mapping remains", printed)
+
+
+class TestHfMountV15Integration(unittest.TestCase):
+    def test_windows_nfs_loopback_host_matches_hf_mount_fnv1a(self):
+        # FNV-1a 32-bit of "w:" (0x77, 0x3a)
+        h = 0x811C9DC5
+        for b in b"w:":
+            h = ((h ^ b) * 0x01000193) & 0xFFFFFFFF
+        expected = f"127.{h & 0xFF}.{(h >> 8) & 0xFF}.{max((h >> 16) & 0xFF, 2)}"
+        self.assertEqual(windows_mount.windows_nfs_loopback_host("W:"), expected)
+        self.assertEqual(windows_mount.windows_nfs_loopback_host("w:"), expected)
+        self.assertEqual(windows_mount.windows_nfs_loopback_host(Path("W:")), expected)
+        self.assertNotEqual(
+            windows_mount.windows_nfs_loopback_host("W:"),
+            windows_mount.windows_nfs_loopback_host("X:"),
+        )
+
+    def test_hf_mount_version_loopback_mode_detection(self):
+        self.assertTrue(windows_mount.hf_mount_uses_per_mount_loopback("v0.15.0-acc"))
+        self.assertTrue(windows_mount.hf_mount_uses_per_mount_loopback("v0.14.0-acc"))
+        self.assertTrue(windows_mount.hf_mount_uses_per_mount_loopback("v0.14.1"))
+        self.assertTrue(windows_mount.hf_mount_uses_per_mount_loopback(None))
+        self.assertFalse(windows_mount.hf_mount_uses_per_mount_loopback("v0.13.6-acc-pr140"))
+        self.assertFalse(windows_mount.hf_mount_uses_per_mount_loopback("v0.6.5-acc-pr140-p16"))
+
+        derived = windows_mount.windows_nfs_loopback_host("W:")
+        self.assertEqual(windows_mount.windows_nfs_candidate_hosts("W:", "v0.15.0-acc"), (derived,))
+        self.assertEqual(
+            windows_mount.windows_nfs_candidate_hosts("W:", "v0.13.6-acc-pr140"),
+            windows_mount.WINDOWS_NFS_LOOPBACK_HOSTS,
+        )
+
+    def test_map_windows_network_drive_uses_derived_loopback_host(self):
+        derived = windows_mount.windows_nfs_loopback_host("W:")
+        commands = []
+
+        def fake_run(cmd, *args, **kwargs):
+            commands.append(cmd)
+            return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="W: is now successfully connected", stderr="")
+
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(windows_mount, "_load_stale_windows_nfs_hosts", return_value=set()))
+            stack.enter_context(mock.patch.object(windows_mount, "_save_stale_windows_nfs_hosts"))
+            stack.enter_context(mock.patch.object(windows_mount, "cleanup_stale_rdp_namespace_entries"))
+            stack.enter_context(mock.patch.object(windows_mount, "configure_windows_nfs_drive_cache"))
+            label_mock = stack.enter_context(mock.patch.object(windows_mount, "configure_windows_explorer_drive_label"))
+            stack.enter_context(mock.patch.object(windows_mount, "cleanup_stuck_windows_mount_processes"))
+            stack.enter_context(mock.patch.object(windows_mount, "wait_for_nfs_umount_idle"))
+            stack.enter_context(mock.patch.object(windows_mount, "is_nfs_daemon_running", return_value=True))
+            tcp_mock = stack.enter_context(mock.patch.object(windows_mount, "is_tcp_port_open", return_value=True))
+            stack.enter_context(mock.patch.object(windows_mount, "probe_mounted_windows_drive", return_value=(True, False, "")))
+            stack.enter_context(mock.patch.object(windows_mount.subprocess, "run", side_effect=fake_run))
+
+            ok, _ = windows_mount.map_windows_network_drive(
+                "W:",
+                max_attempts=2,
+                label="demo",
+                nfs_hosts=(derived,),
+                portmapper_host=derived,
+            )
+
+        self.assertTrue(ok)
+        tcp_mock.assert_called_once_with(derived, windows_mount.NFS_PORTMAPPER_PORT)
+        mount_cmds = [c for c in commands if c and c[0].endswith("mount.exe")]
+        self.assertEqual(len(mount_cmds), 1)
+        self.assertIn(f"\\\\{derived}\\!", mount_cmds[0])
+        self.assertEqual(label_mock.call_args.kwargs["host"], derived)
+
+    def test_start_windows_mount_passes_uid_gid_zero_and_derived_host(self):
+        derived = windows_mount.windows_nfs_loopback_host("W:")
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(windows_mount, "is_windows_admin", return_value=True))
+            admin_mock = stack.enter_context(mock.patch.object(windows_mount, "_start_windows_mount_as_admin"))
+
+            windows_mount.start_windows_mount(
+                project_slug="demo",
+                mount_point_abs=Path("W:"),
+                mode="bucket",
+                overlay=False,
+                read_only=False,
+                server_url="https://accelerator.iiasa.ac.at",
+                token="tok",
+                db_path="C:\\db.json",
+                cache_base=Path("C:\\ProgramData\\accli\\cache"),
+                server_xet_cache_dir=Path("C:\\ProgramData\\accli\\cache\\xet"),
+                hf_mount_bin=Path("C:\\Users\\u\\.accli\\bin\\hf-mount-nfs.exe"),
+                env={},
+                binary_version="v0.15.0-acc",
+            )
+
+        kwargs = admin_mock.call_args.kwargs
+        self.assertEqual(kwargs["nfs_hosts"], (derived,))
+        self.assertEqual(kwargs["portmapper_host"], derived)
+        args = kwargs["args"]
+        uid_idx = args.index("--uid")
+        gid_idx = args.index("--gid")
+        self.assertEqual(args[uid_idx + 1], "0")
+        self.assertEqual(args[gid_idx + 1], "0")
+        self.assertLess(uid_idx, args.index("bucket"))
+
+    def test_setup_ps1_helper_passes_uid_gid_zero_and_default_version_is_v15(self):
+        from accli import mount_downloader
+
+        self.assertEqual(mount_downloader.DEFAULT_VERSION, "v0.15.0-acc")
+        setup_path = windows_mount.locate_setup_nfs_script()
+        self.assertIsNotNone(setup_path)
+        mount_helper, _ = windows_mount.extract_helper_scripts_from_setup(setup_path)
+        self.assertIn('"--uid", "0"', mount_helper)
+        self.assertIn('"--gid", "0"', mount_helper)
 
 
 if __name__ == "__main__":
