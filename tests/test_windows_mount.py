@@ -67,6 +67,21 @@ class TestProbeMountedWindowsDrive(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("The network path was not found", err)
 
+    def test_stale_handle_fails_fast_without_sleeping(self):
+        stale_err = OSError(9, "The handle is invalid")
+        stale_err.winerror = 6
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(windows_mount.os.path, "exists", return_value=True))
+            stack.enter_context(mock.patch.object(windows_mount.os, "listdir", side_effect=stale_err))
+            sleep_mock = stack.enter_context(mock.patch.object(windows_mount.time, "sleep"))
+
+            ok, err = windows_mount.probe_mounted_windows_drive("W:\\", timeout_secs=15.0, poll_interval=0.5)
+
+        self.assertFalse(ok)
+        self.assertIn("The handle is invalid", err)
+        self.assertIn(windows_mount._STALE_HANDLE_HINT, err)
+        sleep_mock.assert_not_called()
+
 
 class TestMapWindowsNetworkDrive(unittest.TestCase):
     def _base_patches(self, stack):

@@ -703,6 +703,9 @@ def configure_windows_explorer_drive_label(
 # ---------------------------------------------------------------- Drive mapping & readiness probe
 
 
+_STALE_HANDLE_HINT = "stale Windows NFS handle"
+
+
 def probe_mounted_windows_drive(
     drive_root: str,
     timeout_secs: float = NFS_DRIVE_PROBE_TIMEOUT_SECS,
@@ -712,7 +715,11 @@ def probe_mounted_windows_drive(
     Verify that a newly mapped Windows NFS drive is accessible in the user session.
 
     Non-empty roots succeed immediately. A consistently accessible empty root (e.g. an empty
-    project) is accepted after NFS_EMPTY_DRIVE_CONFIRM_PROBES clean probes while the daemon is alive.
+    project) is accepted after NFS_EMPTY_DRIVE_CONFIRM_PROBES clean probes while the daemon is
+    alive. hf-mount >= v0.14.0 (`src/nfs.rs:fh_to_id`) always resolves the root inode regardless
+    of server generation and embeds paths in 64-byte handles, so root READDIR does not hit
+    NFS3ERR_STALE across daemon restarts. If WinError 6 / errno 9 still occurs unexpectedly,
+    fail fast with an actionable message instead of polling for the full timeout.
     Returns (is_ready, last_error_detail).
     """
     empty_ok_count = 0
@@ -738,6 +745,10 @@ def probe_mounted_windows_drive(
                 empty_ok_count = 0
                 last_probe_err = "drive path not visible in user session"
         except OSError as exc:
+            if getattr(exc, "winerror", None) == 6 or exc.errno == 9:
+                return False, (
+                    f"{exc} ({_STALE_HANDLE_HINT}; close Explorer windows using {drive_root} or restart Windows)"
+                )
             empty_ok_count = 0
             last_probe_err = str(exc)
 
@@ -812,6 +823,9 @@ def map_windows_network_drive(
                     return True, (res.stdout or "").strip()
 
                 last_err = f"mount.exe reported success but drive {drive_root} was not accessible ({probe_err})"
+                if _STALE_HANDLE_HINT in probe_err:
+                    subprocess.run(["net", "use", target_str, "/delete", "/y"], capture_output=True)
+                    return False, last_err
                 # Clean up the stale mount connection and reset NfsClnt (only when using Task Scheduler)
                 subprocess.run(["net", "use", target_str, "/delete", "/y"], capture_output=True)
                 if use_scheduled_task:
