@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import locale
 import os
 import re
 import shutil
@@ -552,12 +553,19 @@ def _run_cmd_with_hard_timeout(
     stdout_text = ""
     stderr_text = ""
     if capture_output:
+        encoding = "oem" if os.name == "nt" else (locale.getpreferredencoding(False) or "utf-8")
         try:
+            out_file.seek(0)
+            stdout_text = out_file.read().decode(encoding, errors="replace")
+        except LookupError:
             out_file.seek(0)
             stdout_text = out_file.read().decode("utf-8", errors="replace")
         except Exception:
             pass
         try:
+            err_file.seek(0)
+            stderr_text = err_file.read().decode(encoding, errors="replace")
+        except LookupError:
             err_file.seek(0)
             stderr_text = err_file.read().decode("utf-8", errors="replace")
         except Exception:
