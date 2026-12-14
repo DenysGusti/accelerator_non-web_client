@@ -115,6 +115,15 @@ class TestMountLifecycle(unittest.TestCase):
             len(structure1), 0,
             f"Expected structure to be not empty after 1st mount, got: {structure1}"
         )
+        if platform.system() == "Windows":
+            mount_out = subprocess.run(
+                ["C:\\Windows\\System32\\mount.exe"],
+                capture_output=True,
+                text=True,
+                errors="replace",
+                timeout=10,
+            ).stdout
+            self.assertIn("mount=soft", mount_out.lower(), f"Expected soft NFS mount, got:\n{mount_out}")
         file1, bytes_read1 = self.read_any_file(self.mount_path)
         self.assertIsNotNone(file1)
 
@@ -122,6 +131,13 @@ class TestMountLifecycle(unittest.TestCase):
         print(f"\n--- Step 3: Stopping mount at '{self.mount_arg}' ---")
         stop = self.run_cli(["mount", "stop", self.mount_arg], 30)
         self.assertEqual(stop.returncode, 0, f"Mount stop failed: {stop.stderr or stop.stdout}")
+        if platform.system() == "Windows":
+            from accli import windows_mount
+
+            self.assertFalse(
+                windows_mount.is_windows_drive_mapped(self.mount_arg),
+                f"Drive {self.mount_arg} is still mapped (or lingering in HKCU\\Network) after mount stop.",
+            )
         time.sleep(3)
 
         # Step 4: Second mount start

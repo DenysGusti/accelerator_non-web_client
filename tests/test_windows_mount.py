@@ -625,5 +625,527 @@ class TestWindowsMountOrchestration(unittest.TestCase):
                 self.assertEqual(ctx.exception.exit_code, 1)
 
 
+class TestPersistentWindowsNfsCleanup(unittest.TestCase):
+    def _make_fake_winreg(self, entries):
+        """Build a minimal in-memory winreg module for HKCU\\Network\\<letter> tests."""
+        deleted = []
+
+        class FakeKey:
+            def __init__(self, values):
+                self.values = values
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+        def open_key(root, subkey, reserved=0, access=0):
+            if subkey not in entries:
+                raise FileNotFoundError(subkey)
+            return FakeKey(entries[subkey])
+
+        def query_value(key, name):
+            if name not in key.values:
+                raise FileNotFoundError(name)
+            return key.values[name], 1
+
+        def delete_key(root, subkey):
+            if subkey not in entries:
+                raise FileNotFoundError(subkey)
+            del entries[subkey]
+            deleted.append(subkey)
+
+        fake_winreg = types.SimpleNamespace(
+            HKEY_CURRENT_USER=object(),
+            KEY_READ=0x20019,
+            OpenKey=open_key,
+            QueryValueEx=query_value,
+            DeleteKey=delete_key,
+        )
+        return fake_winreg, deleted
+
+    def test_is_windows_drive_mapped_detects_unavailable_persistent_mapping(self):
+        fake_winreg, _ = self._make_fake_winreg(
+            {"Network\\W": {"RemotePath": "\\\\localhost\\!", "ProviderName": "NFS Network"}}
+        )
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.dict(sys.modules, {"winreg": fake_winreg}))
+            stack.enter_context(mock.patch.object(windows_mount, "_is_windows_logical_drive_present", return_value=False))
+            self.assertTrue(windows_mount.is_windows_drive_mapped("W:"))
+            self.assertFalse(windows_mount.is_windows_drive_mapped("X:"))
+
+    def test_remove_persistent_loopback_nfs_drive_key_only_removes_loopback_nfs(self):
+        entries = {
+            "Network\\W": {"RemotePath": "\\\\localhost\\!", "ProviderName": "NFS Network"},
+            "Network\\X": {"RemotePath": "\\\\127.42.19.7\\!", "ProviderName": "NFS Network"},
+            "Network\\A": {"RemotePath": "\\\\100.72.130.104\\C$", "ProviderName": "Microsoft Windows Network"},
+            "Network\\N": {"RemotePath": "\\\\fileserver\\share", "ProviderName": "NFS Network"},
+        }
+        fake_winreg, deleted = self._make_fake_winreg(entries)
+        with mock.patch.dict(sys.modules, {"winreg": fake_winreg}):
+            self.assertTrue(windows_mount._remove_persistent_loopback_nfs_drive_key("W:"))
+            self.assertTrue(windows_mount._remove_persistent_loopback_nfs_drive_key("X:"))
+            self.assertFalse(windows_mount._remove_persistent_loopback_nfs_drive_key("A:"))
+            self.assertFalse(windows_mount._remove_persistent_loopback_nfs_drive_key("N:"))
+        self.assertEqual(deleted, ["Network\\W", "Network\\X"])
+        self.assertIn("Network\\A", entries)
+        self.assertIn("Network\\N", entries)
+
+    def test_normalize_windows_drive_letter_rejects_non_ascii(self):
+        self.assertEqual(windows_mount._normalize_windows_drive_letter("w:\\"), "W")
+        self.assertIsNone(windows_mount._normalize_windows_drive_letter("Ä:"))
+
+    def test_stop_runs_umount_when_net_use_returns_zero_but_persistent_nfs_remains(self):
+        mapped = {"W": True}
+        commands = []
+
+        def fake_run(cmd, *args, **kwargs):
+            commands.append(cmd)
+            if cmd[:3] == ["net", "use", "W:"]:
+                # Simulate Windows quirk: net use reports success without deleting HKCU\Network\W
+                return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="W: was deleted successfully.\n", stderr="")
+            if cmd[0] == "C:\\Windows\\System32\\umount.exe":
+                mapped["W"] = False
+                return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+            return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="Ready", stderr="")
+
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(windows_mount, "is_windows_admin", return_value=False))
+            stack.enter_context(mock.patch.object(windows_mount, "stop_nfs_watcher"))
+            stack.enter_context(mock.patch.object(windows_mount, "_is_windows_logical_drive_present", return_value=False))
+            stack.enter_context(mock.patch.object(windows_mount, "is_windows_drive_mapped", side_effect=lambda _d: mapped["W"]))
+            stack.enter_context(mock.patch.object(windows_mount, "is_nfs_daemon_running", return_value=False))
+            stack.enter_context(mock.patch.object(windows_mount, "has_scheduled_task", return_value=True))
+            stack.enter_context(mock.patch.object(windows_mount, "cleanup_stuck_windows_mount_processes"))
+            stack.enter_context(mock.patch.object(windows_mount, "wait_for_nfs_umount_idle"))
+            stack.enter_context(mock.patch.object(windows_mount, "_is_persistent_loopback_nfs_drive", return_value=False))
+            broadcast_mock = stack.enter_context(mock.patch.object(windows_mount, "_broadcast_windows_drive_change"))
+            stack.enter_context(mock.patch.object(windows_mount.time, "sleep"))
+            stack.enter_context(mock.patch.object(windows_mount.subprocess, "run", side_effect=fake_run))
+
+            windows_mount.stop_windows_mount(Path("W:"))
+
+        # Should not revive accli-mount-nfs for an already-disconnected persistent drive
+        self.assertNotIn(["schtasks", "/run", "/tn", "accli-mount-nfs"], commands)
+        self.assertIn(["C:\\Windows\\System32\\umount.exe", "-f", "W:"], commands)
+        broadcast_mock.assert_called_once_with("W:\\", arrival=False)
+
+    def test_stop_runs_umount_when_net_use_times_out(self):
+        mapped = {"W": True}
+        commands = []
+
+        def fake_run(cmd, *args, **kwargs):
+            commands.append(cmd)
+            if cmd[:3] == ["net", "use", "W:"]:
+                raise subprocess.TimeoutExpired(cmd=cmd, timeout=10)
+            if cmd[0] == "C:\\Windows\\System32\\umount.exe":
+                mapped["W"] = False
+                return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+            return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="Ready", stderr="")
+
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(windows_mount, "is_windows_admin", return_value=False))
+            stack.enter_context(mock.patch.object(windows_mount, "stop_nfs_watcher"))
+            stack.enter_context(mock.patch.object(windows_mount, "_is_windows_logical_drive_present", return_value=False))
+            stack.enter_context(mock.patch.object(windows_mount, "is_windows_drive_mapped", side_effect=lambda _d: mapped["W"]))
+            stack.enter_context(mock.patch.object(windows_mount, "is_nfs_daemon_running", return_value=False))
+            stack.enter_context(mock.patch.object(windows_mount, "has_scheduled_task", return_value=True))
+            stack.enter_context(mock.patch.object(windows_mount, "cleanup_stuck_windows_mount_processes"))
+            stack.enter_context(mock.patch.object(windows_mount, "wait_for_nfs_umount_idle"))
+            stack.enter_context(mock.patch.object(windows_mount, "_is_persistent_loopback_nfs_drive", return_value=False))
+            broadcast_mock = stack.enter_context(mock.patch.object(windows_mount, "_broadcast_windows_drive_change"))
+            stack.enter_context(mock.patch.object(windows_mount.time, "sleep"))
+            stack.enter_context(mock.patch.object(windows_mount.subprocess, "run", side_effect=fake_run))
+
+            windows_mount.stop_windows_mount(Path("W:"))
+
+        self.assertIn(["C:\\Windows\\System32\\umount.exe", "-f", "W:"], commands)
+        broadcast_mock.assert_called_once_with("W:\\", arrival=False)
+
+    def test_stop_does_not_claim_success_if_drive_remains_mapped(self):
+        def fake_run(cmd, *args, **kwargs):
+            return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="W: was deleted successfully.\n", stderr="")
+
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(windows_mount, "is_windows_admin", return_value=False))
+            stack.enter_context(mock.patch.object(windows_mount, "stop_nfs_watcher"))
+            stack.enter_context(mock.patch.object(windows_mount, "_is_windows_logical_drive_present", return_value=True))
+            stack.enter_context(mock.patch.object(windows_mount, "is_windows_drive_mapped", return_value=True))
+            stack.enter_context(mock.patch.object(windows_mount, "is_nfs_daemon_running", return_value=True))
+            stack.enter_context(mock.patch.object(windows_mount, "has_scheduled_task", return_value=True))
+            stack.enter_context(mock.patch.object(windows_mount, "cleanup_stuck_windows_mount_processes"))
+            stack.enter_context(mock.patch.object(windows_mount, "wait_for_nfs_umount_idle"))
+            broadcast_mock = stack.enter_context(mock.patch.object(windows_mount, "_broadcast_windows_drive_change"))
+            print_mock = stack.enter_context(mock.patch.object(windows_mount, "print"))
+            stack.enter_context(mock.patch.object(windows_mount.time, "sleep"))
+            stack.enter_context(mock.patch.object(windows_mount.subprocess, "run", side_effect=fake_run))
+
+            windows_mount.stop_windows_mount(Path("W:"))
+
+        broadcast_mock.assert_not_called()
+        printed = " ".join(str(call.args[0]) for call in print_mock.call_args_list if call.args)
+        self.assertNotIn("Mount stopped successfully", printed)
+        self.assertIn("Attempted to unmount", printed)
+
+    def test_map_error_85_falls_back_to_umount_when_net_use_leaves_drive_mapped(self):
+        commands = []
+        mount_calls = 0
+
+        def fake_run(cmd, *args, **kwargs):
+            nonlocal mount_calls
+            commands.append(cmd)
+            if cmd[0].endswith("mount.exe"):
+                mount_calls += 1
+                if mount_calls == 1:
+                    return subprocess.CompletedProcess(
+                        args=cmd, returncode=1, stdout="", stderr="Network Error - 85: The local device name is already in use."
+                    )
+                return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="W: is now successfully connected", stderr="")
+            return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(windows_mount, "_load_stale_windows_nfs_hosts", return_value=set()))
+            stack.enter_context(mock.patch.object(windows_mount, "_save_stale_windows_nfs_hosts"))
+            stack.enter_context(mock.patch.object(windows_mount, "cleanup_stale_rdp_namespace_entries"))
+            stack.enter_context(mock.patch.object(windows_mount, "configure_windows_nfs_drive_cache"))
+            stack.enter_context(mock.patch.object(windows_mount, "configure_windows_explorer_drive_label"))
+            stack.enter_context(mock.patch.object(windows_mount, "cleanup_stuck_windows_mount_processes"))
+            stack.enter_context(mock.patch.object(windows_mount, "wait_for_nfs_umount_idle"))
+            stack.enter_context(mock.patch.object(windows_mount, "is_nfs_daemon_running", return_value=True))
+            stack.enter_context(mock.patch.object(windows_mount, "is_tcp_port_open", return_value=True))
+            stack.enter_context(mock.patch.object(windows_mount, "wait_for_nfs_portmapper", return_value=True))
+            stack.enter_context(mock.patch.object(windows_mount, "is_windows_drive_mapped", return_value=True))
+            stack.enter_context(mock.patch.object(windows_mount, "_is_windows_logical_drive_present", return_value=False))
+            stack.enter_context(mock.patch.object(windows_mount, "_is_persistent_loopback_nfs_drive", return_value=True))
+            remove_key_mock = stack.enter_context(mock.patch.object(windows_mount, "_remove_persistent_loopback_nfs_drive_key", return_value=True))
+            stack.enter_context(mock.patch.object(windows_mount, "probe_mounted_windows_drive", return_value=(True, False, "")))
+            stack.enter_context(mock.patch.object(windows_mount.time, "sleep"))
+            stack.enter_context(mock.patch.object(windows_mount.subprocess, "run", side_effect=fake_run))
+
+            ok, _ = windows_mount.map_windows_network_drive("W:", max_attempts=2, label="demo")
+
+        self.assertTrue(ok)
+        self.assertIn(["C:\\Windows\\System32\\umount.exe", "-f", "W:"], commands)
+        remove_key_mock.assert_called_once_with("W:")
+
+    def test_admin_mount_skips_auto_mount_and_maps_with_soft_mount(self):
+        fake_proc = mock.MagicMock()
+        fake_proc.pid = 4321
+        fake_proc.poll.return_value = None
+        caller_env = {"ACC_ENDPOINT": "https://accelerator.iiasa.ac.at"}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch.object(windows_mount.Path, "home", return_value=Path(tmp)))
+                stack.enter_context(mock.patch.object(windows_mount, "configure_windows_nfs_drive_cache"))
+                stack.enter_context(mock.patch.object(windows_mount, "configure_windows_explorer_drive_label"))
+                popen_mock = stack.enter_context(mock.patch.object(windows_mount.subprocess, "Popen", return_value=fake_proc))
+                portmapper_mock = stack.enter_context(mock.patch.object(windows_mount, "wait_for_nfs_portmapper", return_value=True))
+                map_mock = stack.enter_context(mock.patch.object(windows_mount, "map_windows_network_drive", return_value=(True, "ok")))
+                watcher_mock = stack.enter_context(mock.patch.object(windows_mount, "start_nfs_watcher"))
+
+                windows_mount._start_windows_mount_as_admin(
+                    project_slug="demo",
+                    mount_point_abs=Path("W:"),
+                    args=["hf-mount-nfs.exe", "bucket", "demo", "W:"],
+                    env=caller_env,
+                )
+
+        spawn_env = popen_mock.call_args.kwargs["env"]
+        self.assertEqual(spawn_env["HF_MOUNT_SKIP_AUTO_MOUNT"], "1")
+        self.assertNotIn("HF_MOUNT_SKIP_AUTO_MOUNT", caller_env)
+        portmapper_mock.assert_called_once_with(
+            windows_mount.NFS_PORTMAPPER_HOST,
+            windows_mount.NFS_PORTMAPPER_PORT,
+            windows_mount.NFS_PORTMAPPER_WAIT_SECS,
+        )
+        map_mock.assert_called_once_with(Path("W:"), 5, label="demo", use_scheduled_task=False)
+        watcher_mock.assert_called_once_with("W:", interval=30)
+        fake_proc.terminate.assert_not_called()
+
+    def test_admin_mount_terminates_daemon_if_drive_mapping_fails(self):
+        fake_proc = mock.MagicMock()
+        fake_proc.pid = 4321
+        fake_proc.poll.return_value = None
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch.object(windows_mount.Path, "home", return_value=Path(tmp)))
+                stack.enter_context(mock.patch.object(windows_mount, "configure_windows_nfs_drive_cache"))
+                stack.enter_context(mock.patch.object(windows_mount, "configure_windows_explorer_drive_label"))
+                stack.enter_context(mock.patch.object(windows_mount.subprocess, "Popen", return_value=fake_proc))
+                stack.enter_context(mock.patch.object(windows_mount, "wait_for_nfs_portmapper", return_value=True))
+                stack.enter_context(mock.patch.object(windows_mount, "map_windows_network_drive", return_value=(False, "mount failed")))
+                watcher_mock = stack.enter_context(mock.patch.object(windows_mount, "start_nfs_watcher"))
+
+                with self.assertRaises(windows_mount.typer.Exit) as ctx:
+                    windows_mount._start_windows_mount_as_admin(
+                        project_slug="demo",
+                        mount_point_abs=Path("W:"),
+                        args=["hf-mount-nfs.exe", "bucket", "demo", "W:"],
+                        env={},
+                    )
+
+        self.assertEqual(ctx.exception.exit_code, 1)
+        fake_proc.terminate.assert_called_once()
+        watcher_mock.assert_not_called()
+
+    def test_admin_mount_exits_when_daemon_crashes_before_portmapper(self):
+        fake_proc = mock.MagicMock()
+        fake_proc.pid = 4321
+        fake_proc.poll.return_value = 2
+        fake_proc.returncode = 2
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch.object(windows_mount.Path, "home", return_value=Path(tmp)))
+                stack.enter_context(mock.patch.object(windows_mount, "configure_windows_nfs_drive_cache"))
+                stack.enter_context(mock.patch.object(windows_mount, "configure_windows_explorer_drive_label"))
+                stack.enter_context(mock.patch.object(windows_mount.subprocess, "Popen", return_value=fake_proc))
+                stack.enter_context(mock.patch.object(windows_mount, "wait_for_nfs_portmapper", return_value=False))
+                map_mock = stack.enter_context(mock.patch.object(windows_mount, "map_windows_network_drive"))
+
+                with self.assertRaises(windows_mount.typer.Exit) as ctx:
+                    windows_mount._start_windows_mount_as_admin(
+                        project_slug="demo",
+                        mount_point_abs=Path("W:"),
+                        args=["hf-mount-nfs.exe", "bucket", "demo", "W:"],
+                        env={},
+                    )
+
+        self.assertEqual(ctx.exception.exit_code, 1)
+        map_mock.assert_not_called()
+        fake_proc.terminate.assert_not_called()
+
+    def test_admin_mount_terminates_daemon_on_portmapper_timeout(self):
+        fake_proc = mock.MagicMock()
+        fake_proc.pid = 4321
+        fake_proc.poll.return_value = None
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch.object(windows_mount.Path, "home", return_value=Path(tmp)))
+                stack.enter_context(mock.patch.object(windows_mount, "configure_windows_nfs_drive_cache"))
+                stack.enter_context(mock.patch.object(windows_mount, "configure_windows_explorer_drive_label"))
+                stack.enter_context(mock.patch.object(windows_mount.subprocess, "Popen", return_value=fake_proc))
+                stack.enter_context(mock.patch.object(windows_mount, "wait_for_nfs_portmapper", return_value=False))
+                map_mock = stack.enter_context(mock.patch.object(windows_mount, "map_windows_network_drive"))
+
+                with self.assertRaises(windows_mount.typer.Exit) as ctx:
+                    windows_mount._start_windows_mount_as_admin(
+                        project_slug="demo",
+                        mount_point_abs=Path("W:"),
+                        args=["hf-mount-nfs.exe", "bucket", "demo", "W:"],
+                        env={},
+                    )
+
+        self.assertEqual(ctx.exception.exit_code, 1)
+        fake_proc.terminate.assert_called_once()
+        map_mock.assert_not_called()
+
+    def test_is_persistent_loopback_nfs_drive_edge_cases(self):
+        entries = {
+            "Network\\A": {"RemotePath": "\\\\127.0.0.1\\!\\", "ProviderName": "NFS network"},
+            "Network\\B": {"RemotePath": "\\\\LOCALHOST.\\!", "ProviderName": "NFS Network"},
+            "Network\\C": {"RemotePath": "\\\\127.999.0.1\\!", "ProviderName": "NFS Network"},
+            "Network\\D": {"RemotePath": "\\\\127.0.0.1\\other", "ProviderName": "NFS Network"},
+            "Network\\E": {"RemotePath": "\\\\127.0.0.1\\!"},
+            "Network\\F": {"ProviderName": "NFS Network"},
+        }
+        fake_winreg, _ = self._make_fake_winreg(entries)
+        with mock.patch.dict(sys.modules, {"winreg": fake_winreg}):
+            self.assertTrue(windows_mount._is_persistent_loopback_nfs_drive("A:"))
+            self.assertTrue(windows_mount._is_persistent_loopback_nfs_drive("B:"))
+            self.assertFalse(windows_mount._is_persistent_loopback_nfs_drive("C:"))
+            self.assertFalse(windows_mount._is_persistent_loopback_nfs_drive("D:"))
+            self.assertFalse(windows_mount._is_persistent_loopback_nfs_drive("E:"))
+            self.assertFalse(windows_mount._is_persistent_loopback_nfs_drive("F:"))
+
+    def test_stop_removes_registry_key_when_umount_leaves_disconnected_loopback_nfs(self):
+        entries = {"Network\\W": {"RemotePath": "\\\\127.0.0.1\\!", "ProviderName": "NFS Network"}}
+        fake_winreg, deleted = self._make_fake_winreg(entries)
+
+        def fake_run(cmd, *args, **kwargs):
+            if cmd[0] == "C:\\Windows\\System32\\umount.exe":
+                raise subprocess.TimeoutExpired(cmd=cmd, timeout=10)
+            return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="Ready", stderr="")
+
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.dict(sys.modules, {"winreg": fake_winreg}))
+            stack.enter_context(mock.patch.object(windows_mount, "is_windows_admin", return_value=False))
+            stack.enter_context(mock.patch.object(windows_mount, "stop_nfs_watcher"))
+            stack.enter_context(mock.patch.object(windows_mount, "_is_windows_logical_drive_present", return_value=False))
+            stack.enter_context(mock.patch.object(windows_mount, "is_nfs_daemon_running", return_value=False))
+            stack.enter_context(mock.patch.object(windows_mount, "has_scheduled_task", return_value=True))
+            cleanup_mock = stack.enter_context(mock.patch.object(windows_mount, "cleanup_stuck_windows_mount_processes"))
+            stack.enter_context(mock.patch.object(windows_mount, "wait_for_nfs_umount_idle"))
+            broadcast_mock = stack.enter_context(mock.patch.object(windows_mount, "_broadcast_windows_drive_change"))
+            stack.enter_context(mock.patch.object(windows_mount.time, "sleep"))
+            stack.enter_context(mock.patch.object(windows_mount.subprocess, "run", side_effect=fake_run))
+
+            windows_mount.stop_windows_mount(Path("W:"))
+
+        self.assertEqual(deleted, ["Network\\W"])
+        self.assertGreaterEqual(cleanup_mock.call_count, 2)
+        broadcast_mock.assert_called_once_with("W:\\", arrival=False)
+
+    def test_map_error_85_does_not_delete_registry_key_while_logical_drive_is_active(self):
+        mount_calls = 0
+
+        def fake_run(cmd, *args, **kwargs):
+            nonlocal mount_calls
+            if cmd[0].endswith("mount.exe"):
+                mount_calls += 1
+                if mount_calls == 1:
+                    return subprocess.CompletedProcess(
+                        args=cmd, returncode=1, stdout="", stderr="Network Error - 85: The local device name is already in use."
+                    )
+                return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="W: is now successfully connected", stderr="")
+            return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(windows_mount, "_load_stale_windows_nfs_hosts", return_value=set()))
+            stack.enter_context(mock.patch.object(windows_mount, "_save_stale_windows_nfs_hosts"))
+            stack.enter_context(mock.patch.object(windows_mount, "cleanup_stale_rdp_namespace_entries"))
+            stack.enter_context(mock.patch.object(windows_mount, "configure_windows_nfs_drive_cache"))
+            stack.enter_context(mock.patch.object(windows_mount, "configure_windows_explorer_drive_label"))
+            stack.enter_context(mock.patch.object(windows_mount, "cleanup_stuck_windows_mount_processes"))
+            stack.enter_context(mock.patch.object(windows_mount, "wait_for_nfs_umount_idle"))
+            stack.enter_context(mock.patch.object(windows_mount, "is_nfs_daemon_running", return_value=True))
+            stack.enter_context(mock.patch.object(windows_mount, "is_tcp_port_open", return_value=True))
+            stack.enter_context(mock.patch.object(windows_mount, "wait_for_nfs_portmapper", return_value=True))
+            stack.enter_context(mock.patch.object(windows_mount, "is_windows_drive_mapped", return_value=True))
+            stack.enter_context(mock.patch.object(windows_mount, "_is_windows_logical_drive_present", return_value=True))
+            stack.enter_context(mock.patch.object(windows_mount, "_is_persistent_loopback_nfs_drive", return_value=True))
+            cancel_mock = stack.enter_context(
+                mock.patch.object(windows_mount, "_cancel_windows_network_connection", return_value=True)
+            )
+            remove_key_mock = stack.enter_context(mock.patch.object(windows_mount, "_remove_persistent_loopback_nfs_drive_key"))
+            stack.enter_context(mock.patch.object(windows_mount, "probe_mounted_windows_drive", return_value=(True, False, "")))
+            stack.enter_context(mock.patch.object(windows_mount.time, "sleep"))
+            stack.enter_context(mock.patch.object(windows_mount.subprocess, "run", side_effect=fake_run))
+
+            ok, _ = windows_mount.map_windows_network_drive("W:", max_attempts=2, label="demo")
+
+        self.assertTrue(ok)
+        cancel_mock.assert_called_once_with("W:")
+        remove_key_mock.assert_not_called()
+
+    def test_map_without_scheduled_task_never_invokes_schtasks_on_probe_failure(self):
+        commands = []
+        probe_calls = 0
+
+        def fake_run(cmd, *args, **kwargs):
+            commands.append(cmd)
+            return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="W: is now successfully connected", stderr="")
+
+        def fake_probe(_drive_root):
+            nonlocal probe_calls
+            probe_calls += 1
+            if probe_calls == 1:
+                return False, False, "transient probe error"
+            return True, False, ""
+
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(windows_mount, "_load_stale_windows_nfs_hosts", return_value=set()))
+            stack.enter_context(mock.patch.object(windows_mount, "_save_stale_windows_nfs_hosts"))
+            stack.enter_context(mock.patch.object(windows_mount, "cleanup_stale_rdp_namespace_entries"))
+            stack.enter_context(mock.patch.object(windows_mount, "configure_windows_nfs_drive_cache"))
+            stack.enter_context(mock.patch.object(windows_mount, "configure_windows_explorer_drive_label"))
+            stack.enter_context(mock.patch.object(windows_mount, "cleanup_stuck_windows_mount_processes"))
+            umount_idle_mock = stack.enter_context(mock.patch.object(windows_mount, "wait_for_nfs_umount_idle"))
+            stack.enter_context(mock.patch.object(windows_mount, "is_nfs_daemon_running", return_value=True))
+            stack.enter_context(mock.patch.object(windows_mount, "is_tcp_port_open", return_value=True))
+            stack.enter_context(mock.patch.object(windows_mount, "wait_for_nfs_portmapper", return_value=True))
+            stack.enter_context(mock.patch.object(windows_mount, "probe_mounted_windows_drive", side_effect=fake_probe))
+            stack.enter_context(mock.patch.object(windows_mount.time, "sleep"))
+            stack.enter_context(mock.patch.object(windows_mount.subprocess, "run", side_effect=fake_run))
+
+            ok, _ = windows_mount.map_windows_network_drive("W:", max_attempts=2, label="demo", use_scheduled_task=False)
+
+        self.assertTrue(ok)
+        umount_idle_mock.assert_not_called()
+        self.assertFalse(any(cmd and cmd[0] == "schtasks" for cmd in commands))
+
+    def test_start_reclaims_disconnected_loopback_nfs_drive_letter(self):
+        entries = {
+            "Network\\W": {"RemotePath": "\\\\127.0.0.1\\!", "ProviderName": "NFS Network"},
+            "Network\\X": {"RemotePath": "\\\\fileserver\\share", "ProviderName": "Microsoft Windows Network"},
+        }
+        fake_winreg, deleted = self._make_fake_winreg(entries)
+
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.dict(sys.modules, {"winreg": fake_winreg}))
+            stack.enter_context(mock.patch.object(windows_mount, "is_nfs_daemon_running", return_value=False))
+            stack.enter_context(mock.patch.object(windows_mount, "_is_windows_logical_drive_present", return_value=False))
+            cancel_mock = stack.enter_context(
+                mock.patch.object(windows_mount, "_cancel_windows_network_connection", return_value=False)
+            )
+
+            self.assertEqual(windows_mount.find_available_windows_drive("W"), "W:")
+            chosen = windows_mount.resolve_windows_start_mount_point(None)
+
+        self.assertEqual(chosen, Path("W:"))
+        cancel_mock.assert_called_once_with("W:")
+        self.assertEqual(deleted, ["Network\\W"])
+        # Non-accli disconnected SMB mapping on X: is still treated as in use
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.dict(sys.modules, {"winreg": fake_winreg}))
+            stack.enter_context(mock.patch.object(windows_mount, "_is_windows_logical_drive_present", return_value=False))
+            self.assertTrue(windows_mount._is_drive_in_use_for_start("X"))
+
+    def test_stop_wrong_drive_guard_rejects_disconnected_non_nfs_and_stale_other_letter_nfs(self):
+        entries = {
+            "Network\\X": {"RemotePath": "\\\\fileserver\\share", "ProviderName": "Microsoft Windows Network"},
+            "Network\\Y": {"RemotePath": "\\\\127.0.0.1\\!", "ProviderName": "NFS Network"},
+        }
+        fake_winreg, _ = self._make_fake_winreg(entries)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            config_dir = Path(tmp)
+            (config_dir / "mount_config.json").write_text('{"mount_point": "W:"}', encoding="utf-8")
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch.dict(sys.modules, {"winreg": fake_winreg}))
+                stack.enter_context(mock.patch.object(windows_mount, "is_nfs_daemon_running", return_value=True))
+                stack.enter_context(mock.patch.object(windows_mount, "_is_windows_logical_drive_present", return_value=False))
+
+                for bad_drive in ("X:", "Y:"):
+                    with self.assertRaises(windows_mount.typer.Exit) as ctx:
+                        windows_mount.resolve_windows_stop_mount_point(Path(bad_drive), config_dir=config_dir)
+                    self.assertEqual(ctx.exception.exit_code, 1)
+
+    def test_stop_succeeds_with_warning_if_non_accli_persistent_key_remains(self):
+        entries = {
+            "Network\\W": {"RemotePath": "\\\\fileserver\\share", "ProviderName": "Microsoft Windows Network"},
+        }
+        fake_winreg, deleted = self._make_fake_winreg(entries)
+
+        def fake_run(cmd, *args, **kwargs):
+            return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="Ready", stderr="")
+
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.dict(sys.modules, {"winreg": fake_winreg}))
+            stack.enter_context(mock.patch.object(windows_mount, "is_windows_admin", return_value=False))
+            stack.enter_context(mock.patch.object(windows_mount, "stop_nfs_watcher"))
+            stack.enter_context(mock.patch.object(windows_mount, "_is_windows_logical_drive_present", return_value=False))
+            stack.enter_context(mock.patch.object(windows_mount, "is_nfs_daemon_running", return_value=False))
+            stack.enter_context(mock.patch.object(windows_mount, "has_scheduled_task", return_value=True))
+            stack.enter_context(mock.patch.object(windows_mount, "cleanup_stuck_windows_mount_processes"))
+            stack.enter_context(mock.patch.object(windows_mount, "wait_for_nfs_umount_idle"))
+            broadcast_mock = stack.enter_context(mock.patch.object(windows_mount, "_broadcast_windows_drive_change"))
+            print_mock = stack.enter_context(mock.patch.object(windows_mount, "print"))
+            stack.enter_context(mock.patch.object(windows_mount.time, "sleep"))
+            stack.enter_context(mock.patch.object(windows_mount.subprocess, "run", side_effect=fake_run))
+
+            windows_mount.stop_windows_mount(Path("W:"))
+
+        self.assertEqual(deleted, [])
+        broadcast_mock.assert_called_once_with("W:\\", arrival=False)
+        printed = " ".join(str(call.args[0]) for call in print_mock.call_args_list if call.args)
+        self.assertIn("Mount stopped successfully", printed)
+        self.assertIn("Non-accli persistent network mapping remains", printed)
+
+
 if __name__ == "__main__":
     unittest.main()
