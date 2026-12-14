@@ -1262,6 +1262,157 @@ class TestHfMountV15Integration(unittest.TestCase):
         self.assertIn('"--uid", "0"', mount_helper)
         self.assertIn('"--gid", "0"', mount_helper)
 
+    def test_windows_nfs_loopback_host_clamps_last_octet_to_at_least_2(self):
+        # Find a short input whose FNV-1a 3rd byte ((h >> 16) & 0xFF) is 0 or 1
+        candidate = None
+        for i in range(10000):
+            s = f"test_{i}:"
+            h = 0x811C9DC5
+            for b in s.encode("utf-8"):
+                h = ((h ^ b) * 0x01000193) & 0xFFFFFFFF
+            if ((h >> 16) & 0xFF) < 2:
+                candidate = s
+                break
+        self.assertIsNotNone(candidate)
+        host = windows_mount.windows_nfs_loopback_host(candidate)
+        self.assertEqual(int(host.split(".")[-1]), 2)
+
+    def test_start_windows_mount_legacy_v13_uses_127_0_0_1_and_aliases(self):
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(windows_mount, "is_windows_admin", return_value=True))
+            admin_mock = stack.enter_context(mock.patch.object(windows_mount, "_start_windows_mount_as_admin"))
+
+            windows_mount.start_windows_mount(
+                project_slug="demo",
+                mount_point_abs=Path("W:"),
+                mode="bucket",
+                overlay=False,
+                read_only=False,
+                server_url="https://accelerator.iiasa.ac.at",
+                token="tok",
+                db_path="C:\\db.json",
+                cache_base=Path("C:\\ProgramData\\accli\\cache"),
+                server_xet_cache_dir=Path("C:\\ProgramData\\accli\\cache\\xet"),
+                hf_mount_bin=Path("C:\\Users\\u\\.accli\\bin\\hf-mount-nfs.exe"),
+                env={},
+                binary_version="v0.13.6-acc-pr140",
+            )
+
+        kwargs = admin_mock.call_args.kwargs
+        self.assertEqual(kwargs["nfs_hosts"], windows_mount.WINDOWS_NFS_LOOPBACK_HOSTS)
+        self.assertEqual(kwargs["portmapper_host"], "127.0.0.1")
+
+    def test_task_scheduler_and_uac_paths_pass_derived_loopback_host(self):
+        derived = windows_mount.windows_nfs_loopback_host("W:")
+
+        # 1. Task Scheduler path
+        with tempfile.TemporaryDirectory() as tmp:
+            config_dir = Path(tmp)
+            fake_bin = config_dir / "src-hf-mount-nfs.exe"
+            fake_bin.write_bytes(b"bin")
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch.object(windows_mount, "stage_windows_mount_binaries", return_value=fake_bin))
+                stack.enter_context(
+                    mock.patch.object(
+                        windows_mount.subprocess,
+                        "run",
+                        return_value=subprocess.CompletedProcess(args=["schtasks"], returncode=0, stdout="", stderr=""),
+                    )
+                )
+                stable_mock = stack.enter_context(mock.patch.object(windows_mount, "ensure_nfs_daemon_stable", return_value=True))
+                map_mock = stack.enter_context(mock.patch.object(windows_mount, "map_windows_network_drive", return_value=(True, "ok")))
+                stack.enter_context(mock.patch.object(windows_mount, "start_nfs_watcher"))
+
+                ok = windows_mount._start_windows_mount_via_task(
+                    project_slug="demo",
+                    mount_point_abs=Path("W:"),
+                    mode="bucket",
+                    overlay=False,
+                    read_only=False,
+                    server_url="https://accelerator.iiasa.ac.at",
+                    token="tok",
+                    db_path="C:\\db.json",
+                    server_xet_cache_dir=config_dir / "xet",
+                    hf_mount_bin=fake_bin,
+                    config_dir=config_dir,
+                    nfs_hosts=(derived,),
+                    portmapper_host=derived,
+                )
+
+        self.assertTrue(ok)
+        stable_mock.assert_called_once_with(30.0, host=derived)
+        map_mock.assert_called_once_with(
+            Path("W:"), 5, label="demo", nfs_hosts=(derived,), portmapper_host=derived
+        )
+
+        # 2. UAC fallback path
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(
+                mock.patch.object(
+                    windows_mount.subprocess,
+                    "run",
+                    return_value=subprocess.CompletedProcess(args=["powershell"], returncode=0, stdout="", stderr=""),
+                )
+            )
+            pm_mock = stack.enter_context(mock.patch.object(windows_mount, "wait_for_nfs_portmapper", return_value=True))
+            uac_map_mock = stack.enter_context(mock.patch.object(windows_mount, "map_windows_network_drive", return_value=(True, "ok")))
+            stack.enter_context(mock.patch.object(windows_mount, "start_nfs_watcher"))
+
+            windows_mount._start_windows_mount_via_uac(
+                project_slug="demo",
+                mount_point_abs=Path("W:"),
+                hf_mount_bin=Path("C:\\hf-mount-nfs.exe"),
+                args=["C:\\hf-mount-nfs.exe", "bucket", "demo", "W:"],
+                env={},
+                nfs_hosts=(derived,),
+                portmapper_host=derived,
+            )
+
+        pm_mock.assert_called_once_with(derived, windows_mount.NFS_PORTMAPPER_PORT, windows_mount.NFS_PORTMAPPER_WAIT_SECS)
+        uac_map_mock.assert_called_once_with(
+            Path("W:"), 5, label="demo", use_scheduled_task=False, nfs_hosts=(derived,), portmapper_host=derived
+        )
+
+    def test_stop_unmaps_derived_and_legacy_loopback_unc_shares(self):
+        derived = windows_mount.windows_nfs_loopback_host("W:")
+        commands = []
+
+        def fake_run(cmd, *args, **kwargs):
+            commands.append(cmd)
+            return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="Ready", stderr="")
+
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(windows_mount, "is_windows_admin", return_value=False))
+            stack.enter_context(mock.patch.object(windows_mount, "stop_nfs_watcher"))
+            stack.enter_context(mock.patch.object(windows_mount, "_is_windows_logical_drive_present", return_value=False))
+            stack.enter_context(mock.patch.object(windows_mount, "is_windows_drive_mapped", return_value=False))
+            stack.enter_context(mock.patch.object(windows_mount, "_is_persistent_loopback_nfs_drive", return_value=False))
+            stack.enter_context(mock.patch.object(windows_mount, "_get_persistent_windows_network_drive", return_value=None))
+            stack.enter_context(mock.patch.object(windows_mount, "is_nfs_daemon_running", return_value=False))
+            stack.enter_context(mock.patch.object(windows_mount, "has_scheduled_task", return_value=True))
+            stack.enter_context(mock.patch.object(windows_mount, "cleanup_stuck_windows_mount_processes"))
+            stack.enter_context(mock.patch.object(windows_mount, "wait_for_nfs_umount_idle"))
+            stack.enter_context(mock.patch.object(windows_mount, "_broadcast_windows_drive_change"))
+            stack.enter_context(mock.patch.object(windows_mount.time, "sleep"))
+            stack.enter_context(mock.patch.object(windows_mount.subprocess, "run", side_effect=fake_run))
+
+            windows_mount.stop_windows_mount(Path("W:"))
+
+        self.assertIn(["net", "use", f"\\\\{derived}\\!", "/delete", "/y"], commands)
+        self.assertIn(["net", "use", "\\\\127.0.0.1\\!", "/delete", "/y"], commands)
+        self.assertIn(["net", "use", "\\\\localhost\\!", "/delete", "/y"], commands)
+
+    def test_ensure_nfs_daemon_stable_uses_custom_host(self):
+        derived = windows_mount.windows_nfs_loopback_host("W:")
+        with contextlib.ExitStack() as stack:
+            pm_mock = stack.enter_context(mock.patch.object(windows_mount, "wait_for_nfs_portmapper", return_value=True))
+            stack.enter_context(mock.patch.object(windows_mount, "is_nfs_daemon_running", return_value=True))
+            stack.enter_context(mock.patch.object(windows_mount.time, "sleep"))
+
+            self.assertTrue(windows_mount.ensure_nfs_daemon_stable(30.0, host=derived))
+
+        pm_mock.assert_called_once_with(derived, windows_mount.NFS_PORTMAPPER_PORT, 30.0)
+
 
 if __name__ == "__main__":
     unittest.main()

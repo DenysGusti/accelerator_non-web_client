@@ -1818,9 +1818,16 @@ def stop_windows_mount(mount_point_abs: Path) -> None:
     # died, briefly revive the daemon so Windows NfsRdr can complete the unmount instead of hanging.
     # (Disconnected/Unavailable persistent entries in HKCU\Network\<letter> do not need a daemon.)
     if _is_windows_logical_drive_present(target_str) and not is_nfs_daemon_running():
+        revive_host = derived_host
+        persistent_info = _get_persistent_windows_network_drive(target_str)
+        if persistent_info is not None:
+            remote_path, _ = persistent_info
+            m = re.match(r"^\\\\([^\\]+)\\!\\?$", remote_path.strip(), re.IGNORECASE)
+            if m:
+                revive_host = m.group(1)
         try:
             subprocess.run(["schtasks", "/run", "/tn", "accli-mount-nfs"], capture_output=True, timeout=5)
-            wait_for_nfs_portmapper(derived_host, NFS_PORTMAPPER_PORT, 5.0)
+            wait_for_nfs_portmapper(revive_host, NFS_PORTMAPPER_PORT, 5.0)
         except Exception:
             pass
 
