@@ -1392,8 +1392,8 @@ class TestOrphanedLoopbackNfsDosDeviceCleanup(unittest.TestCase):
             stack.enter_context(mock.patch.object(windows_mount, "_query_dos_device_targets", return_value=[target]))
             stack.enter_context(
                 mock.patch.object(
-                    windows_mount.subprocess,
-                    "run",
+                    windows_mount,
+                    "_run_cmd_with_hard_timeout",
                     return_value=subprocess.CompletedProcess(args=[], returncode=0, stdout=mount_output_active, stderr=""),
                 )
             )
@@ -1410,8 +1410,8 @@ class TestOrphanedLoopbackNfsDosDeviceCleanup(unittest.TestCase):
             stack.enter_context(mock.patch.object(windows_mount, "_query_dos_device_targets", return_value=[target]))
             stack.enter_context(
                 mock.patch.object(
-                    windows_mount.subprocess,
-                    "run",
+                    windows_mount,
+                    "_run_cmd_with_hard_timeout",
                     return_value=subprocess.CompletedProcess(args=[], returncode=0, stdout=mount_output_empty, stderr=""),
                 )
             )
@@ -1426,6 +1426,23 @@ class TestOrphanedLoopbackNfsDosDeviceCleanup(unittest.TestCase):
         remove_mock.assert_called_once_with("W", target)
         notify_mock.assert_called_once_with("W")
         clear_labels_mock.assert_called_once_with(hosts=("127.0.0.1",))
+
+    def test_get_active_nfsclnt_drive_letters_returns_none_on_unrecognized_output(self):
+        with mock.patch.object(
+            windows_mount,
+            "_run_cmd_with_hard_timeout",
+            return_value=subprocess.CompletedProcess(args=[], returncode=0, stdout="Unexpected output\n", stderr=""),
+        ):
+            self.assertIsNone(windows_mount._get_active_nfsclnt_drive_letters())
+
+        # Wrapped remote column after separator is still parsed
+        wrapped = "Local    Remote\n--------------------\nW:\n         \\\\127.0.0.1\\!\n"
+        with mock.patch.object(
+            windows_mount,
+            "_run_cmd_with_hard_timeout",
+            return_value=subprocess.CompletedProcess(args=[], returncode=0, stdout=wrapped, stderr=""),
+        ):
+            self.assertEqual(windows_mount._get_active_nfsclnt_drive_letters(), {"W"})
 
     def test_start_reclaims_orphaned_loopback_dos_symlinks_instead_of_drifting(self):
         # Simulate Mykola's exact scenario: W: -> 127.0.0.1 and X: -> localhost are both orphaned,
@@ -1582,12 +1599,34 @@ class TestOrphanedLoopbackNfsDosDeviceCleanup(unittest.TestCase):
         self.assertEqual(popen_mock.call_args.kwargs["stdout"], subprocess.DEVNULL)
         self.assertEqual(popen_mock.call_args.kwargs["stderr"], subprocess.DEVNULL)
 
+    def test_run_cmd_with_hard_timeout_captures_stdout_and_stderr_via_temp_files(self):
+        def fake_popen(cmd, stdin=None, stdout=None, stderr=None, creationflags=0):
+            stdout.write(b"out-text")
+            stderr.write(b"err-text")
+            stdout.flush()
+            stderr.flush()
+
+            class DoneProc:
+                def wait(self, timeout=None):
+                    return 2
+
+            return DoneProc()
+
+        with mock.patch.object(windows_mount.subprocess, "Popen", side_effect=fake_popen):
+            res = windows_mount._run_cmd_with_hard_timeout(["umount.exe", "-f", "W:"], timeout=5, capture_output=True)
+
+        self.assertIsNotNone(res)
+        self.assertEqual(res.returncode, 2)
+        self.assertEqual(res.stdout, "out-text")
+        self.assertEqual(res.stderr, "err-text")
+
     def test_stop_bails_out_to_daemon_kill_when_net_use_hangs_behind_wedged_daemon(self):
         daemon_running = {"alive": True}
         present_drives = {"W"}
         commands = []
+        derived = windows_mount.windows_nfs_loopback_host("W:")
 
-        def fake_hard_cmd(cmd, timeout):
+        def fake_hard_cmd(cmd, timeout, capture_output=False):
             commands.append(("hard", cmd))
             if cmd[:3] == ["net", "use", "W:"]:
                 return None  # Simulated hang in NfsRdr
@@ -1630,15 +1669,22 @@ class TestOrphanedLoopbackNfsDosDeviceCleanup(unittest.TestCase):
             windows_mount.stop_windows_mount(Path("W:"))
 
         # Should jump straight from timed-out `net use W:` to `accli-umount-nfs` without trying
-        # pre-kill `umount.exe` or `net use \\host\!` (which would also hang on NfsRdr).
-        hard_cmds = [cmd for kind, cmd in commands if kind == "hard"]
-        self.assertEqual(hard_cmds, [["net", "use", "W:", "/delete", "/y"]])
-        self.assertIn(("run", ["schtasks", "/run", "/tn", "accli-umount-nfs"]), commands)
+        # pre-kill `umount.exe` or `net use \\host\!`, then run per-host cleanup after daemon kill.
+        kill_idx = commands.index(("run", ["schtasks", "/run", "/tn", "accli-umount-nfs"]))
+        pre_kill_hard = [cmd for kind, cmd in commands[:kill_idx] if kind == "hard"]
+        post_kill_hard = [cmd for kind, cmd in commands[kill_idx + 1 :] if kind == "hard"]
+        self.assertEqual(pre_kill_hard, [["net", "use", "W:", "/delete", "/y"]])
+        self.assertIn(["net", "use", f"\\\\{derived}\\!", "/delete", "/y"], post_kill_hard)
+        self.assertIn(["net", "use", "\\\\127.0.0.1\\!", "/delete", "/y"], post_kill_hard)
         broadcast_mock.assert_called_once_with("W:\\", arrival=False)
 
     def test_soft_mount_timeout_exceeds_hf_mount_read_fetch_timeout(self):
         self.assertGreater(windows_mount.NFS_MOUNT_SOFT_TIMEOUT_SECS, 30)
         self.assertGreaterEqual(windows_mount.NFS_MOUNT_RETRIES, 1)
+        self.assertGreater(
+            windows_mount.NFS_MOUNT_CMD_TIMEOUT_SECS,
+            windows_mount.NFS_MOUNT_SOFT_TIMEOUT_SECS * (windows_mount.NFS_MOUNT_RETRIES + 1),
+        )
 
 
 if __name__ == "__main__":

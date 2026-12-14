@@ -26,7 +26,8 @@ _LOOPBACK_IPV4_RE = re.compile(
 )
 _MRXNFS_DOS_TARGET_RE = re.compile(r"^\\Device\\MRxNfs\\;[^\\]+\\([^\\]+)\\!\\?$", re.IGNORECASE)
 _MOUNTPOINTS2_SUBKEY_RE = re.compile(r"^##([^#]+)#!#?$", re.IGNORECASE)
-_MOUNT_EXE_DRIVE_ROW_RE = re.compile(r"^\s*([a-zA-Z]):\s+\S+")
+_MOUNT_EXE_SEPARATOR_RE = re.compile(r"^\s*-{10,}\s*$")
+_MOUNT_EXE_DRIVE_ROW_RE = re.compile(r"^\s*([a-zA-Z]):(?:\s|$)")
 DDD_RAW_TARGET_PATH = 0x00000001
 DDD_REMOVE_DEFINITION = 0x00000002
 DDD_EXACT_MATCH_ON_REMOVE = 0x00000004
@@ -37,7 +38,8 @@ SHCNF_FLUSHNOWAIT = 0x2000
 # not abandon and retry requests while a CAS fetch is still in flight (issue #52).
 NFS_MOUNT_SOFT_TIMEOUT_SECS = 35
 NFS_MOUNT_RETRIES = 1
-NFS_MOUNT_CMD_TIMEOUT_SECS = 20
+# Keep mount.exe command timeout above the worst-case soft-mount RPC budget (timeout * (retries + 1)).
+NFS_MOUNT_CMD_TIMEOUT_SECS = NFS_MOUNT_SOFT_TIMEOUT_SECS * (NFS_MOUNT_RETRIES + 1) + 5
 NFS_PORTMAPPER_PORT = 111
 NFS_PORTMAPPER_WAIT_SECS = 15.0
 NFS_DRIVE_PROBE_TIMEOUT_SECS = 15.0
@@ -223,30 +225,29 @@ def _get_loopback_mrxnfs_dos_target(drive: str) -> Optional[str]:
 def _get_active_nfsclnt_drive_letters() -> Optional[Set[str]]:
     """
     Query Windows Client for NFS (mount.exe) for currently tracked drive letters.
-    Returns a set of uppercase drive letters on success, or None if mount.exe failed/timed out.
+    Uses ``_run_cmd_with_hard_timeout`` so a wedged ``NfsRdr`` cannot hang the caller.
+    Returns a set of uppercase drive letters only when the table header/separator is positively
+    recognized; otherwise returns None (unknown) so live mounts are never misclassified as orphaned.
     """
-    try:
-        result = subprocess.run(
-            ["C:\\Windows\\System32\\mount.exe"],
-            capture_output=True,
-            text=True,
-            errors="replace",
-            timeout=5,
-        )
-    except subprocess.TimeoutExpired:
+    result = _run_cmd_with_hard_timeout(["C:\\Windows\\System32\\mount.exe"], timeout=5, capture_output=True)
+    if result is None:
         cleanup_stuck_windows_mount_processes()
         return None
-    except Exception:
-        return None
-
     if result.returncode != 0:
         return None
 
+    saw_separator = False
     drives: Set[str] = set()
     for line in (result.stdout or "").splitlines():
+        if not saw_separator:
+            if _MOUNT_EXE_SEPARATOR_RE.match(line):
+                saw_separator = True
+            continue
         m = _MOUNT_EXE_DRIVE_ROW_RE.match(line)
         if m:
             drives.add(m.group(1).upper())
+    if not saw_separator:
+        return None
     return drives
 
 
@@ -479,31 +480,101 @@ def stop_nfs_watcher(mount_point: str) -> None:
 # ---------------------------------------------------------------- Process, RDP & daemon helpers
 
 
-def _run_cmd_with_hard_timeout(cmd: list[str], timeout: float) -> Optional[subprocess.CompletedProcess]:
+def _run_cmd_with_hard_timeout(
+    cmd: list[str],
+    timeout: float,
+    capture_output: bool = False,
+) -> Optional[subprocess.CompletedProcess]:
     """
     Run a Windows unmount/network command with a hard wall-clock timeout that never blocks in
     ``Popen.communicate()`` or ``Popen.__exit__()`` if the child is stuck in unkillable kernel
-    ``NfsRdr`` I/O. Returns ``CompletedProcess`` on completion, or ``None`` on timeout/error.
+    ``NfsRdr`` I/O. When ``capture_output=True``, stdout/stderr are redirected to temporary files
+    (no pipes) so errors and command output are preserved without risking pipe-drain deadlocks.
+    Returns ``CompletedProcess`` on completion, or ``None`` on timeout/error.
     """
+    out_file = None
+    err_file = None
+    out_path = None
+    err_path = None
     try:
+        if capture_output:
+            out_file = tempfile.NamedTemporaryFile(mode="wb+", delete=False)
+            err_file = tempfile.NamedTemporaryFile(mode="wb+", delete=False)
+            out_path = out_file.name
+            err_path = err_file.name
+            stdout_target = out_file
+            stderr_target = err_file
+        else:
+            stdout_target = subprocess.DEVNULL
+            stderr_target = subprocess.DEVNULL
+
         proc = subprocess.Popen(
             cmd,
             stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+            stdout=stdout_target,
+            stderr=stderr_target,
             creationflags=CREATE_NO_WINDOW,
         )
     except Exception:
+        for f, p in ((out_file, out_path), (err_file, err_path)):
+            if f is not None:
+                try:
+                    f.close()
+                except Exception:
+                    pass
+            if p is not None:
+                try:
+                    os.unlink(p)
+                except Exception:
+                    pass
         return None
+
     try:
         rc = proc.wait(timeout=timeout)
-        return subprocess.CompletedProcess(args=cmd, returncode=rc, stdout="", stderr="")
     except subprocess.TimeoutExpired:
         try:
             proc.kill()
         except Exception:
             pass
+        for f, p in ((out_file, out_path), (err_file, err_path)):
+            if f is not None:
+                try:
+                    f.close()
+                except Exception:
+                    pass
+            if p is not None:
+                try:
+                    os.unlink(p)
+                except Exception:
+                    pass
         return None
+
+    stdout_text = ""
+    stderr_text = ""
+    if capture_output:
+        try:
+            out_file.seek(0)
+            stdout_text = out_file.read().decode("utf-8", errors="replace")
+        except Exception:
+            pass
+        try:
+            err_file.seek(0)
+            stderr_text = err_file.read().decode("utf-8", errors="replace")
+        except Exception:
+            pass
+        for f, p in ((out_file, out_path), (err_file, err_path)):
+            if f is not None:
+                try:
+                    f.close()
+                except Exception:
+                    pass
+            if p is not None:
+                try:
+                    os.unlink(p)
+                except Exception:
+                    pass
+
+    return subprocess.CompletedProcess(args=cmd, returncode=rc, stdout=stdout_text, stderr=stderr_text)
 
 
 def cleanup_stuck_windows_mount_processes() -> None:
@@ -1842,7 +1913,7 @@ def stop_windows_mount(mount_point_abs: Path) -> None:
                 pass
 
     unmount_timed_out = False
-    res = _run_cmd_with_hard_timeout(["net", "use", target_str, "/delete", "/y"], timeout=10)
+    res = _run_cmd_with_hard_timeout(["net", "use", target_str, "/delete", "/y"], timeout=10, capture_output=True)
     if res is None:
         unmount_timed_out = True
         cleanup_stuck_windows_mount_processes()
@@ -1854,7 +1925,7 @@ def stop_windows_mount(mount_point_abs: Path) -> None:
         # Unavailable persistent NFS Network mapping in HKCU\Network\<letter>, or time out (res=None).
         # Always fall back to `umount.exe -f` whenever net use failed, timed out, or the drive is still mapped.
         if res is None or res.returncode != 0 or is_windows_drive_mapped(target_str):
-            res = _run_cmd_with_hard_timeout(["C:\\Windows\\System32\\umount.exe", "-f", target_str], timeout=10)
+            res = _run_cmd_with_hard_timeout(["C:\\Windows\\System32\\umount.exe", "-f", target_str], timeout=10, capture_output=True)
             if res is None:
                 unmount_timed_out = True
                 cleanup_stuck_windows_mount_processes()
@@ -1862,6 +1933,7 @@ def stop_windows_mount(mount_point_abs: Path) -> None:
             for nfs_host in dict.fromkeys((derived_host, *_LEGACY_WINDOWS_NFS_LOOPBACK_HOSTS)):
                 host_res = _run_cmd_with_hard_timeout(["net", "use", f"\\\\{nfs_host}\\!", "/delete", "/y"], timeout=5)
                 if host_res is None:
+                    unmount_timed_out = True
                     cleanup_stuck_windows_mount_processes()
                     if is_nfs_daemon_running():
                         break
@@ -1919,8 +1991,17 @@ def stop_windows_mount(mount_point_abs: Path) -> None:
             capture_output=True,
         )
 
-    if unmount_timed_out and is_windows_drive_mapped(target_str):
-        _run_cmd_with_hard_timeout(["C:\\Windows\\System32\\umount.exe", "-f", target_str], timeout=5)
+    if unmount_timed_out:
+        if is_windows_drive_mapped(target_str):
+            retry_res = _run_cmd_with_hard_timeout(
+                ["C:\\Windows\\System32\\umount.exe", "-f", target_str],
+                timeout=5,
+                capture_output=True,
+            )
+            if retry_res is not None:
+                res = retry_res
+        for nfs_host in dict.fromkeys((derived_host, *_LEGACY_WINDOWS_NFS_LOOPBACK_HOSTS)):
+            _run_cmd_with_hard_timeout(["net", "use", f"\\\\{nfs_host}\\!", "/delete", "/y"], timeout=5)
     _cleanup_loopback_nfs_drive_mapping(target_str)
     if _is_windows_logical_drive_present(target_str):
         _cleanup_orphaned_loopback_nfs_dos_device(target_str)
