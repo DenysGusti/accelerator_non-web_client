@@ -12,7 +12,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import Any, Callable, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, Optional, Set, Tuple
 
 import typer
 from rich import print
@@ -21,8 +21,22 @@ from . import internal_certs
 
 PROGRAM_DATA_DIR = Path("C:/ProgramData/accli")
 _LEGACY_WINDOWS_NFS_LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "localhost.")
-NFS_MOUNT_SOFT_TIMEOUT_SECS = 10
-NFS_MOUNT_RETRIES = 2
+_LOOPBACK_IPV4_RE = re.compile(
+    r"^127\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)$"
+)
+_MRXNFS_DOS_TARGET_RE = re.compile(r"^\\Device\\MRxNfs\\;[^\\]+\\([^\\]+)\\!\\?$", re.IGNORECASE)
+_MOUNTPOINTS2_SUBKEY_RE = re.compile(r"^##([^#]+)#!#?$", re.IGNORECASE)
+_MOUNT_EXE_DRIVE_ROW_RE = re.compile(r"^\s*([a-zA-Z]):\s+\S+")
+DDD_RAW_TARGET_PATH = 0x00000001
+DDD_REMOVE_DEFINITION = 0x00000002
+DDD_EXACT_MATCH_ON_REMOVE = 0x00000004
+SHCNE_DRIVEREMOVED = 0x00000080
+SHCNF_PATHW = 0x0005
+SHCNF_FLUSHNOWAIT = 0x2000
+# Align soft-mount RPC timeout above hf-mount's 30s read_fetch_timeout so Windows NfsRdr does
+# not abandon and retry requests while a CAS fetch is still in flight (issue #52).
+NFS_MOUNT_SOFT_TIMEOUT_SECS = 35
+NFS_MOUNT_RETRIES = 1
 NFS_MOUNT_CMD_TIMEOUT_SECS = 20
 NFS_PORTMAPPER_PORT = 111
 NFS_PORTMAPPER_WAIT_SECS = 15.0
@@ -90,6 +104,14 @@ def _get_persistent_windows_network_drive(drive: str) -> Optional[Tuple[str, str
         return None
 
 
+def _is_loopback_nfs_host(host: str) -> bool:
+    """Return True if host is an accli Windows loopback NFS host (legacy or 127.0.0.0/8)."""
+    normalized = host.strip().lower()
+    if normalized in _LEGACY_WINDOWS_NFS_LOOPBACK_HOSTS:
+        return True
+    return bool(_LOOPBACK_IPV4_RE.match(normalized))
+
+
 def _is_persistent_loopback_nfs_drive(drive: str) -> bool:
     """Return True if HKCU\\Network\\<letter> is a persistent accli loopback NFS mapping."""
     info = _get_persistent_windows_network_drive(drive)
@@ -99,16 +121,10 @@ def _is_persistent_loopback_nfs_drive(drive: str) -> bool:
     if provider_name.strip().lower() != "nfs network":
         return False
     normalized_remote = remote_path.strip().rstrip("\\").lower()
-    expected_remotes = {f"\\\\{host}\\!".lower() for host in _LEGACY_WINDOWS_NFS_LOOPBACK_HOSTS}
-    if normalized_remote in expected_remotes:
-        return True
-    # Also match per-mount IPv4 loopback hosts (127.0.0.0/8) used by hf-mount >= v0.14.0
-    return bool(
-        re.match(
-            r"^\\\\127\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\\!$",
-            normalized_remote,
-        )
-    )
+    m = re.match(r"^\\\\([^\\]+)\\!$", normalized_remote)
+    if not m:
+        return False
+    return _is_loopback_nfs_host(m.group(1))
 
 
 def _cancel_windows_network_connection(drive: str) -> bool:
@@ -160,6 +176,175 @@ def _is_windows_logical_drive_present(drive: str) -> bool:
         return bool(bitmask & (1 << (ord(letter) - ord("A"))))
     except Exception:
         return os.path.exists(f"{letter}:\\")
+
+
+def _extract_loopback_mrxnfs_host(target: str) -> Optional[str]:
+    """
+    If a QueryDosDeviceW target is an accli loopback MRxNfs redirector path
+    (e.g. ``\\Device\\MRxNfs\\;W:000000000009f07d\\127.0.0.1\\!``), return the
+    normalized loopback host; otherwise return None.
+    """
+    m = _MRXNFS_DOS_TARGET_RE.match(target.strip())
+    if not m:
+        return None
+    host = m.group(1).strip().lower()
+    return host if _is_loopback_nfs_host(host) else None
+
+
+def _query_dos_device_targets(drive: str) -> list[str]:
+    """Return the DOS device target path(s) for a Windows drive letter via QueryDosDeviceW."""
+    letter = _normalize_windows_drive_letter(drive)
+    if letter is None:
+        return []
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.windll.kernel32
+        kernel32.QueryDosDeviceW.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD]
+        kernel32.QueryDosDeviceW.restype = wintypes.DWORD
+        buf = ctypes.create_unicode_buffer(4096)
+        count = kernel32.QueryDosDeviceW(f"{letter}:", buf, len(buf))
+        if not count:
+            return []
+        return [entry for entry in buf[:count].split("\x00") if entry]
+    except Exception:
+        return []
+
+
+def _get_loopback_mrxnfs_dos_target(drive: str) -> Optional[str]:
+    """Return the first accli loopback MRxNfs DOS device target for drive, or None."""
+    for target in _query_dos_device_targets(drive):
+        if _extract_loopback_mrxnfs_host(target) is not None:
+            return target
+    return None
+
+
+def _get_active_nfsclnt_drive_letters() -> Optional[Set[str]]:
+    """
+    Query Windows Client for NFS (mount.exe) for currently tracked drive letters.
+    Returns a set of uppercase drive letters on success, or None if mount.exe failed/timed out.
+    """
+    try:
+        result = subprocess.run(
+            ["C:\\Windows\\System32\\mount.exe"],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=5,
+        )
+    except subprocess.TimeoutExpired:
+        cleanup_stuck_windows_mount_processes()
+        return None
+    except Exception:
+        return None
+
+    if result.returncode != 0:
+        return None
+
+    drives: Set[str] = set()
+    for line in (result.stdout or "").splitlines():
+        m = _MOUNT_EXE_DRIVE_ROW_RE.match(line)
+        if m:
+            drives.add(m.group(1).upper())
+    return drives
+
+
+def _remove_dos_device_target(drive: str, target: str) -> bool:
+    """Remove an exact raw DOS device symlink definition in the user session via DefineDosDeviceW."""
+    letter = _normalize_windows_drive_letter(drive)
+    if letter is None or not target:
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.windll.kernel32
+        kernel32.DefineDosDeviceW.argtypes = [wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR]
+        kernel32.DefineDosDeviceW.restype = wintypes.BOOL
+        flags = DDD_RAW_TARGET_PATH | DDD_REMOVE_DEFINITION | DDD_EXACT_MATCH_ON_REMOVE
+        return bool(kernel32.DefineDosDeviceW(flags, f"{letter}:", target))
+    except Exception:
+        return False
+
+
+def _notify_windows_drive_removed(drive: str) -> None:
+    """Broadcast SHChangeNotify(SHCNE_DRIVEREMOVED) so Explorer drops a removed drive letter."""
+    letter = _normalize_windows_drive_letter(drive)
+    if letter is None:
+        return
+    try:
+        import ctypes
+
+        shell32 = ctypes.windll.shell32
+        shell32.SHChangeNotify.argtypes = [ctypes.c_long, ctypes.c_uint, ctypes.c_void_p, ctypes.c_void_p]
+        shell32.SHChangeNotify.restype = None
+        path_ptr = ctypes.c_wchar_p(f"{letter}:\\")
+        shell32.SHChangeNotify(SHCNE_DRIVEREMOVED, SHCNF_PATHW | SHCNF_FLUSHNOWAIT, path_ptr, None)
+    except Exception:
+        pass
+
+
+def _cleanup_orphaned_loopback_nfs_dos_device(
+    drive: str,
+    active_nfs_drives: Optional[Set[str]] = None,
+) -> bool:
+    """
+    If ``drive`` has a DOS device symlink pointing to an accli loopback ``\\Device\\MRxNfs\\...``
+    share but NfsClnt no longer tracks a mount on that letter, remove the orphaned symlink in the
+    user session (no admin rights required) and notify Explorer.
+    """
+    letter = _normalize_windows_drive_letter(drive)
+    if letter is None:
+        return False
+    target = _get_loopback_mrxnfs_dos_target(letter)
+    if target is None:
+        return False
+    if active_nfs_drives is None:
+        active_nfs_drives = _get_active_nfsclnt_drive_letters()
+    if active_nfs_drives is None or letter in active_nfs_drives:
+        return False
+    if not _remove_dos_device_target(letter, target):
+        return False
+    _notify_windows_drive_removed(letter)
+    host = _extract_loopback_mrxnfs_host(target)
+    if host:
+        _clear_windows_explorer_loopback_mountpoint_labels(hosts=(host,))
+    return True
+
+
+def _cleanup_all_orphaned_loopback_nfs_dos_devices() -> list[str]:
+    """
+    Scan active Windows logical drive letters for orphaned accli loopback MRxNfs DOS symlinks
+    (present in QueryDosDeviceW but absent from NfsClnt) and remove them.
+    Returns the list of reclaimed drive letters (e.g. ``["W:", "X:"]``).
+    """
+    candidates: list[tuple[str, str]] = []
+    for code in range(ord("A"), ord("Z") + 1):
+        letter = chr(code)
+        if not _is_windows_logical_drive_present(letter):
+            continue
+        target = _get_loopback_mrxnfs_dos_target(letter)
+        if target is not None:
+            candidates.append((letter, target))
+    if not candidates:
+        return []
+
+    active_nfs_drives = _get_active_nfsclnt_drive_letters()
+    if active_nfs_drives is None:
+        return []
+
+    reclaimed: list[str] = []
+    for letter, target in candidates:
+        if letter in active_nfs_drives:
+            continue
+        if _remove_dos_device_target(letter, target):
+            _notify_windows_drive_removed(letter)
+            host = _extract_loopback_mrxnfs_host(target)
+            if host:
+                _clear_windows_explorer_loopback_mountpoint_labels(hosts=(host,))
+            reclaimed.append(f"{letter}:")
+    return reclaimed
 
 
 def _is_stale_disconnected_loopback_nfs_drive(drive: str) -> bool:
@@ -292,6 +477,33 @@ def stop_nfs_watcher(mount_point: str) -> None:
 
 
 # ---------------------------------------------------------------- Process, RDP & daemon helpers
+
+
+def _run_cmd_with_hard_timeout(cmd: list[str], timeout: float) -> Optional[subprocess.CompletedProcess]:
+    """
+    Run a Windows unmount/network command with a hard wall-clock timeout that never blocks in
+    ``Popen.communicate()`` or ``Popen.__exit__()`` if the child is stuck in unkillable kernel
+    ``NfsRdr`` I/O. Returns ``CompletedProcess`` on completion, or ``None`` on timeout/error.
+    """
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=CREATE_NO_WINDOW,
+        )
+    except Exception:
+        return None
+    try:
+        rc = proc.wait(timeout=timeout)
+        return subprocess.CompletedProcess(args=cmd, returncode=rc, stdout="", stderr="")
+    except subprocess.TimeoutExpired:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        return None
 
 
 def cleanup_stuck_windows_mount_processes() -> None:
@@ -698,6 +910,52 @@ def configure_windows_explorer_drive_label(
     except Exception:
         pass
     _broadcast_windows_drive_change(drive_root, arrival=True)
+
+
+def _clear_windows_explorer_loopback_mountpoint_labels(hosts: Optional[Iterable[str]] = None) -> None:
+    """
+    Clear stale ``_LabelFromReg`` values (and empty subkeys) under
+    ``HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\MountPoints2``
+    for accli loopback NFS shares (``##<loopback-host>#!`` and ``##<loopback-host>#!#``).
+    """
+    base_path = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\MountPoints2"
+    try:
+        import winreg
+    except Exception:
+        return
+
+    subkeys_to_clear: list[str] = []
+    if hosts is not None:
+        for host in hosts:
+            if _is_loopback_nfs_host(host):
+                subkeys_to_clear.extend((f"##{host}#!", f"##{host}#!#"))
+    else:
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, base_path, 0, winreg.KEY_READ) as base_key:
+                idx = 0
+                while True:
+                    try:
+                        subkey = winreg.EnumKey(base_key, idx)
+                    except OSError:
+                        break
+                    idx += 1
+                    m = _MOUNTPOINTS2_SUBKEY_RE.match(subkey)
+                    if m and _is_loopback_nfs_host(m.group(1)):
+                        subkeys_to_clear.append(subkey)
+        except Exception:
+            return
+
+    for subkey in dict.fromkeys(subkeys_to_clear):
+        full_path = f"{base_path}\\{subkey}"
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, full_path, 0, winreg.KEY_SET_VALUE) as key:
+                winreg.DeleteValue(key, "_LabelFromReg")
+        except Exception:
+            pass
+        try:
+            winreg.DeleteKey(winreg.HKEY_CURRENT_USER, full_path)
+        except Exception:
+            pass
 
 
 # ---------------------------------------------------------------- Drive mapping & readiness probe
@@ -1161,6 +1419,10 @@ def resolve_windows_start_mount_point(
         print("[yellow]Please run 'accli mount stop' to unmount before starting a new mount.[/yellow]")
         raise typer.Exit(1)
 
+    # No accli NFS daemon is running; reclaim any orphaned loopback MRxNfs DOS symlinks left behind
+    # after an unclean shutdown/sleep so drive letters do not drift (W: -> X: -> Y:).
+    _cleanup_all_orphaned_loopback_nfs_dos_devices()
+
     if mount_point is None:
         try:
             drive = find_available_windows_drive("W")
@@ -1561,40 +1823,48 @@ def stop_windows_mount(mount_point_abs: Path) -> None:
     derived_host = windows_nfs_loopback_host(target_str)
     # 1. Unmap the network drive in the user session using net use / umount.exe.
     # If the drive is actively mapped in Windows (GetLogicalDrives) but the local NFS daemon has
-    # died, briefly revive the daemon so Windows NfsRdr can complete the unmount instead of hanging.
+    # died, first check if it is only an orphaned DOS device symlink (no NfsClnt mount); otherwise
+    # briefly revive the daemon so Windows NfsRdr can complete the unmount instead of hanging.
     # (Disconnected/Unavailable persistent entries in HKCU\Network\<letter> do not need a daemon.)
     if _is_windows_logical_drive_present(target_str) and not is_nfs_daemon_running():
-        revive_host = derived_host
-        persistent_info = _get_persistent_windows_network_drive(target_str)
-        if persistent_info is not None:
-            remote_path, _ = persistent_info
-            m = re.match(r"^\\\\([^\\]+)\\!\\?$", remote_path.strip(), re.IGNORECASE)
-            if m:
-                revive_host = m.group(1)
-        try:
-            subprocess.run(["schtasks", "/run", "/tn", "accli-mount-nfs"], capture_output=True, timeout=5)
-            wait_for_nfs_portmapper(revive_host, NFS_PORTMAPPER_PORT, 5.0)
-        except Exception:
-            pass
+        if not _cleanup_orphaned_loopback_nfs_dos_device(target_str):
+            revive_host = derived_host
+            persistent_info = _get_persistent_windows_network_drive(target_str)
+            if persistent_info is not None:
+                remote_path, _ = persistent_info
+                m = re.match(r"^\\\\([^\\]+)\\!\\?$", remote_path.strip(), re.IGNORECASE)
+                if m:
+                    revive_host = m.group(1)
+            try:
+                subprocess.run(["schtasks", "/run", "/tn", "accli-mount-nfs"], capture_output=True, timeout=5)
+                wait_for_nfs_portmapper(revive_host, NFS_PORTMAPPER_PORT, 5.0)
+            except Exception:
+                pass
 
-    res = None
-    try:
-        res = subprocess.run(["net", "use", target_str, "/delete", "/y"], capture_output=True, text=True, errors="replace", timeout=10)
-    except subprocess.TimeoutExpired:
+    unmount_timed_out = False
+    res = _run_cmd_with_hard_timeout(["net", "use", target_str, "/delete", "/y"], timeout=10)
+    if res is None:
+        unmount_timed_out = True
         cleanup_stuck_windows_mount_processes()
-    # Windows `net use <drive> /delete /y` can exit 0 ("deleted successfully") while leaving an
-    # Unavailable persistent NFS Network mapping in HKCU\Network\<letter>, or time out (res=None).
-    # Always fall back to `umount.exe -f` whenever net use failed, timed out, or the drive is still mapped.
-    if res is None or res.returncode != 0 or is_windows_drive_mapped(target_str):
-        try:
-            res = subprocess.run(["C:\\Windows\\System32\\umount.exe", "-f", target_str], capture_output=True, text=True, errors="replace", timeout=10)
-        except subprocess.TimeoutExpired:
-            cleanup_stuck_windows_mount_processes()
-    for nfs_host in dict.fromkeys((derived_host, *_LEGACY_WINDOWS_NFS_LOOPBACK_HOSTS)):
-        try:
-            subprocess.run(["net", "use", f"\\\\{nfs_host}\\!", "/delete", "/y"], capture_output=True, timeout=5)
-        except subprocess.TimeoutExpired:
-            cleanup_stuck_windows_mount_processes()
+    # If `net use` timed out while the NFS daemon is still running, NfsRdr is likely wedged
+    # behind an unanswered RPC in hf-mount-nfs.exe; skip further user-session unmount calls
+    # (which would also hang on NfsRdr) and jump straight to killing the daemon / accli-umount-nfs.
+    if not (unmount_timed_out and is_nfs_daemon_running()):
+        # Windows `net use <drive> /delete /y` can exit 0 ("deleted successfully") while leaving an
+        # Unavailable persistent NFS Network mapping in HKCU\Network\<letter>, or time out (res=None).
+        # Always fall back to `umount.exe -f` whenever net use failed, timed out, or the drive is still mapped.
+        if res is None or res.returncode != 0 or is_windows_drive_mapped(target_str):
+            res = _run_cmd_with_hard_timeout(["C:\\Windows\\System32\\umount.exe", "-f", target_str], timeout=10)
+            if res is None:
+                unmount_timed_out = True
+                cleanup_stuck_windows_mount_processes()
+        if not (unmount_timed_out and is_nfs_daemon_running()):
+            for nfs_host in dict.fromkeys((derived_host, *_LEGACY_WINDOWS_NFS_LOOPBACK_HOSTS)):
+                host_res = _run_cmd_with_hard_timeout(["net", "use", f"\\\\{nfs_host}\\!", "/delete", "/y"], timeout=5)
+                if host_res is None:
+                    cleanup_stuck_windows_mount_processes()
+                    if is_nfs_daemon_running():
+                        break
 
     cleanup_stuck_windows_mount_processes()
 
@@ -1649,7 +1919,12 @@ def stop_windows_mount(mount_point_abs: Path) -> None:
             capture_output=True,
         )
 
+    if unmount_timed_out and is_windows_drive_mapped(target_str):
+        _run_cmd_with_hard_timeout(["C:\\Windows\\System32\\umount.exe", "-f", target_str], timeout=5)
     _cleanup_loopback_nfs_drive_mapping(target_str)
+    if _is_windows_logical_drive_present(target_str):
+        _cleanup_orphaned_loopback_nfs_dos_device(target_str)
+    _clear_windows_explorer_loopback_mountpoint_labels()
 
     unmounted_ok = not _is_windows_logical_drive_present(target_str) and not _is_persistent_loopback_nfs_drive(target_str)
     if unmounted_ok:
