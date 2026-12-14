@@ -154,8 +154,14 @@ def _is_stale_disconnected_loopback_nfs_drive(drive: str) -> bool:
 
 
 def _cleanup_stale_disconnected_loopback_nfs_drive(drive: str) -> None:
-    """Best-effort cleanup of a disconnected persistent accli loopback NFS mapping."""
-    if not _is_stale_disconnected_loopback_nfs_drive(drive):
+    """
+    Best-effort cleanup of a stale accli loopback NFS mapping.
+    Uses Win32 WNetCancelConnection2W (CONNECT_UPDATE_PROFILE | force) whenever the persistent
+    entry belongs to accli's loopback NFS share — even if the letter still appears in
+    GetLogicalDrives() — and falls back to deleting the registry key only when no active
+    logical drive remains.
+    """
+    if not _is_persistent_loopback_nfs_drive(drive):
         return
     _cancel_windows_network_connection(drive)
     if _is_stale_disconnected_loopback_nfs_drive(drive):
@@ -1697,12 +1703,9 @@ def resolve_windows_stop_mount_point(
     mount_point_abs = Path(mount_point_str[0].upper() + ":")
 
     # Validate against active config to prevent stopping the wrong mount when a daemon is active.
-    # Ignore unrelated disconnected persistent mappings (e.g. SMB in HKCU\Network) so they cannot
-    # bypass the wrong-drive guard and accidentally stop the active NFS daemon or delete SMB drives.
-    requested_has_nfs_or_active_drive = _is_windows_logical_drive_present(
-        str(mount_point_abs)
-    ) or _is_persistent_loopback_nfs_drive(str(mount_point_abs))
-    if cfg and "mount_point" in cfg and is_nfs_daemon_running() and not requested_has_nfs_or_active_drive:
+    # Only bypass the guard when the requested letter is an active logical drive; disconnected
+    # persistent entries (SMB or stale loopback NFS on another letter) must not kill the active daemon.
+    if cfg and "mount_point" in cfg and is_nfs_daemon_running() and not _is_windows_logical_drive_present(str(mount_point_abs)):
         active_mount = Path(cfg["mount_point"])
         if str(mount_point_abs).upper() != str(active_mount).upper():
             print(f"[bold red]ERROR: You requested to stop '{mount_point_abs}', but the active daemon is mounted at '{active_mount}'.[/bold red]")

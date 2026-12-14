@@ -1017,6 +1017,10 @@ class TestPersistentWindowsNfsCleanup(unittest.TestCase):
             stack.enter_context(mock.patch.object(windows_mount, "wait_for_nfs_portmapper", return_value=True))
             stack.enter_context(mock.patch.object(windows_mount, "is_windows_drive_mapped", return_value=True))
             stack.enter_context(mock.patch.object(windows_mount, "_is_windows_logical_drive_present", return_value=True))
+            stack.enter_context(mock.patch.object(windows_mount, "_is_persistent_loopback_nfs_drive", return_value=True))
+            cancel_mock = stack.enter_context(
+                mock.patch.object(windows_mount, "_cancel_windows_network_connection", return_value=True)
+            )
             remove_key_mock = stack.enter_context(mock.patch.object(windows_mount, "_remove_persistent_loopback_nfs_drive_key"))
             stack.enter_context(mock.patch.object(windows_mount, "probe_mounted_windows_drive", return_value=(True, False, "")))
             stack.enter_context(mock.patch.object(windows_mount.time, "sleep"))
@@ -1025,6 +1029,7 @@ class TestPersistentWindowsNfsCleanup(unittest.TestCase):
             ok, _ = windows_mount.map_windows_network_drive("W:", max_attempts=2, label="demo")
 
         self.assertTrue(ok)
+        cancel_mock.assert_called_once_with("W:")
         remove_key_mock.assert_not_called()
 
     def test_map_without_scheduled_task_never_invokes_schtasks_on_probe_failure(self):
@@ -1090,9 +1095,10 @@ class TestPersistentWindowsNfsCleanup(unittest.TestCase):
             stack.enter_context(mock.patch.object(windows_mount, "_is_windows_logical_drive_present", return_value=False))
             self.assertTrue(windows_mount._is_drive_in_use_for_start("X"))
 
-    def test_stop_wrong_drive_guard_rejects_disconnected_non_nfs_drive(self):
+    def test_stop_wrong_drive_guard_rejects_disconnected_non_nfs_and_stale_other_letter_nfs(self):
         entries = {
             "Network\\X": {"RemotePath": "\\\\fileserver\\share", "ProviderName": "Microsoft Windows Network"},
+            "Network\\Y": {"RemotePath": "\\\\127.0.0.1\\!", "ProviderName": "NFS Network"},
         }
         fake_winreg, _ = self._make_fake_winreg(entries)
 
@@ -1104,10 +1110,10 @@ class TestPersistentWindowsNfsCleanup(unittest.TestCase):
                 stack.enter_context(mock.patch.object(windows_mount, "is_nfs_daemon_running", return_value=True))
                 stack.enter_context(mock.patch.object(windows_mount, "_is_windows_logical_drive_present", return_value=False))
 
-                with self.assertRaises(windows_mount.typer.Exit) as ctx:
-                    windows_mount.resolve_windows_stop_mount_point(Path("X:"), config_dir=config_dir)
-
-        self.assertEqual(ctx.exception.exit_code, 1)
+                for bad_drive in ("X:", "Y:"):
+                    with self.assertRaises(windows_mount.typer.Exit) as ctx:
+                        windows_mount.resolve_windows_stop_mount_point(Path(bad_drive), config_dir=config_dir)
+                    self.assertEqual(ctx.exception.exit_code, 1)
 
     def test_stop_succeeds_with_warning_if_non_accli_persistent_key_remains(self):
         entries = {
