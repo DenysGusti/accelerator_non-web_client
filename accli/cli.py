@@ -29,6 +29,8 @@ from typing_extensions import Annotated
 from ._version import VERSION
 from . import mount_downloader
 from . import xet_cache
+from . import upload_retry
+from .xet_auth import XetTransferAuth
 from . import internal_certs
 from .file_filter import UploadNotConfirmed, confirm_version_control, iter_selected_files
 from .version_checker import check_for_updates, get_upgrade_instruction
@@ -622,7 +624,7 @@ def copy(
         remote_subpath = ""
 
     server_url = get_server_url()
-    cas_token, access_token, expires_at = exchange_refresh_token(project_slug)
+    _, access_token, _ = exchange_refresh_token(project_slug)
 
     # Use accli's own per-server Xet cache (the one `mount start` uses), so `accli cache clear`
     # never touches other Hugging Face tools. hf-xet reads this when a session is created.
@@ -747,9 +749,6 @@ def copy(
 
         print(f"[bold cyan]Downloading {len(files_to_download)} files in {len(batches)} batches using hf-xet...[/bold cyan]")
         
-        refresh_url = f"{server_url.rstrip('/')}/api/v1/oauth/device/cas-token/"
-        refresh_headers = {"Authorization": f"Bearer {cas_token}"}
-        
         import sys
         columns = [
             TextColumn("[progress.description]{task.description}"),
@@ -759,7 +758,7 @@ def copy(
         if sys.stdout.isatty():
             columns.insert(1, BarColumn())
             
-        with Progress(*columns) as progress:
+        with XetTransferAuth(server_url, project_slug) as xet_auth, Progress(*columns) as progress:
             total_size = sum(item[2] for item in files_to_download)
             overall_task = progress.add_task("[green]Total Download Progress...", total=total_size)
             
@@ -789,10 +788,7 @@ def copy(
                 try:
                     with session.new_file_download_group(
                         endpoint=cas_endpoint,
-                        token=cas_token,
-                        token_expiry_unix_secs=expires_at,
-                        token_refresh_url=refresh_url,
-                        token_refresh_headers=refresh_headers,
+                        **xet_auth.hf_xet_auth(),
                         progress_callback=make_progress_handler(completed_in_previous_batches),
                         progress_interval_ms=500,
                     ) as group:
@@ -900,9 +896,6 @@ def copy(
 
         print(f"[bold cyan]Uploading {len(local_paths)} files in {len(batches)} batches using hf-xet...[/bold cyan]")
         
-        refresh_url = f"{server_url.rstrip('/')}/api/v1/oauth/device/cas-token/"
-        refresh_headers = {"Authorization": f"Bearer {cas_token}"}
-        
         import sys
         columns = [
             TextColumn("[progress.description]{task.description}"),
@@ -912,7 +905,7 @@ def copy(
         if sys.stdout.isatty():
             columns.insert(1, BarColumn())
             
-        with Progress(*columns) as progress:
+        with XetTransferAuth(server_url, project_slug) as xet_auth, Progress(*columns) as progress:
             total_size = sum(p.stat().st_size for p in local_paths)
             overall_task = progress.add_task("[green]Total Upload Progress...", total=total_size)
             
@@ -939,47 +932,41 @@ def copy(
                                 progress.update(file_tasks[item_id], visible=False)
                     return on_progress
                     
-                try:
+                # SHA-256 once per batch, not again for each attempt.
+                batch_shas = [compute_sha256(str(p)) for p in b_paths]
+
+                def upload_and_register():
+                    # Valid tokens for each attempt: with a refresh key hf_xet keeps refreshing on
+                    # its own however long the batch takes; otherwise each attempt gets a fresh token.
                     with session.new_upload_commit(
                         endpoint=cas_endpoint,
-                        token=cas_token,
-                        token_expiry_unix_secs=expires_at,
-                        token_refresh_url=refresh_url,
-                        token_refresh_headers=refresh_headers,
+                        **xet_auth.hf_xet_auth(),
                         progress_callback=make_progress_handler(completed_in_previous_batches),
                         progress_interval_ms=500,
                     ) as commit:
                         handles = []
-                        for p in b_paths:
-                            sha = compute_sha256(str(p))
+                        for p, sha in zip(b_paths, batch_shas):
                             h = commit.start_upload_file(str(p), sha256=sha)
                             handles.append((p, sha, h))
-                        
+
                     upload_results = [(p, sha, h.result()) for p, sha, h in handles]
-                except Exception as e:
-                    progress.print(f"[bold red]ERROR: Upload failed for batch {batch_index}: {e}[/bold red]")
-                    if xet_cache.is_shard_rejection(e):
-                        progress.print(xet_cache.SHARD_REJECTED_HINT)
-                    raise typer.Exit(1)
 
-                progress.print("[cyan]Computing SHA-256 hashes and registering metadata for batch...[/cyan]")
-                registration_items = []
-                for local_path, remote_filename, (p, sha256_hash, upload_info) in zip(b_paths, b_remotes, upload_results):
-                    registration_items.append({
-                        "filename": f"{project_slug}/{remote_filename}",
-                        "merkle_hash": upload_info.xet_info.hash,
-                        "sha256": sha256_hash,
-                        "file_size": upload_info.xet_info.file_size,
-                        "content_type": "application/octet-stream"
-                    })
+                    progress.print("[cyan]Registering metadata for batch...[/cyan]")
+                    registration_items = []
+                    for local_path, remote_filename, (p, sha256_hash, upload_info) in zip(b_paths, b_remotes, upload_results):
+                        registration_items.append({
+                            "filename": f"{project_slug}/{remote_filename}",
+                            "merkle_hash": upload_info.xet_info.hash,
+                            "sha256": sha256_hash,
+                            "file_size": upload_info.xet_info.file_size,
+                            "content_type": "application/octet-stream"
+                        })
 
-                headers = {
-                    "Content-Type": "application/json",
-                    "X-Project-Slug": project_slug,
-                    "Authorization": f"Bearer {cas_token}"
-                }
-
-                try:
+                    headers = {
+                        "Content-Type": "application/json",
+                        "X-Project-Slug": project_slug,
+                        "Authorization": f"Bearer {xet_auth.token()[0]}"
+                    }
                     response = requests.post(
                         register_url,
                         json={"items": registration_items},
@@ -987,26 +974,36 @@ def copy(
                         verify=(not ACCLI_DEBUG)
                     )
                     response.raise_for_status()
-                    
-                    batch_size = sum(p.stat().st_size for p in b_paths)
-                    completed_in_previous_batches += batch_size
+
+                def on_retry(attempt_number, error, wait):
+                    progress.print(
+                        f"[yellow]Batch {batch_index}: attempt {attempt_number} failed ({error}). "
+                        f"Retrying in {wait} s; the server may be restarting.[/yellow]"
+                    )
                     progress.update(overall_task, completed=completed_in_previous_batches)
-                    
-                    progress.print(f"[bold green][OK] Batch {batch_index} registered successfully![/bold green]")
+
+                try:
+                    upload_retry.retry_batch(upload_and_register, on_retry)
+                except typer.Exit:
+                    raise  # the token exchange has already printed why
                 except requests.exceptions.HTTPError as e:
                     detail = None
                     try:
                         detail = e.response.json().get("detail")
                     except Exception:
                         pass
-                    if detail:
-                        progress.print(f"[bold red]ERROR: Bulk metadata registration failed for batch {batch_index}: {detail}[/bold red]")
-                    else:
-                        progress.print(f"[bold red]ERROR: Bulk metadata registration failed for batch {batch_index}: {e}[/bold red]")
+                    progress.print(f"[bold red]ERROR: Bulk metadata registration failed for batch {batch_index}: {detail or e}[/bold red]")
                     raise typer.Exit(1)
                 except Exception as e:
-                    progress.print(f"[bold red]ERROR: Bulk metadata registration failed for batch {batch_index}: {e}[/bold red]")
+                    progress.print(f"[bold red]ERROR: Upload failed for batch {batch_index}: {e}[/bold red]")
+                    if xet_cache.is_shard_rejection(e):
+                        progress.print(xet_cache.SHARD_REJECTED_HINT)
                     raise typer.Exit(1)
+
+                batch_size = sum(p.stat().st_size for p in b_paths)
+                completed_in_previous_batches += batch_size
+                progress.update(overall_task, completed=completed_in_previous_batches)
+                progress.print(f"[bold green][OK] Batch {batch_index} registered successfully![/bold green]")
             upload_marker.__exit__(None, None, None)
 
         print("[bold green][OK] Upload completed successfully![/bold green]")

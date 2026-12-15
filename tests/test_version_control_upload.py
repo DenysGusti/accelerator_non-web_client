@@ -99,6 +99,8 @@ def _copy(folder, *extra, cache_dir):
     with mock.patch.object(cli, "check_for_updates", return_value=(False, None)), \
             mock.patch.object(cli, "get_server_url", return_value="https://acc.example"), \
             mock.patch.object(cli, "exchange_refresh_token", return_value=("cas", "access", 9999999999)), \
+            mock.patch.object(cli.XetTransferAuth, "__enter__", lambda self: self), \
+            mock.patch("accli.xet_auth.exchange_refresh_token", return_value=("cas", "access", 9999999999)), \
             mock.patch.object(xet_cache, "check_gc_id"), \
             mock.patch.object(xet_cache, "xet_cache_dir", return_value=cache_dir), \
             mock.patch.object(cli.hf_xet, "XetSession", return_value=session), \

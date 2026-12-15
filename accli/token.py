@@ -77,6 +77,11 @@ def get_token():
     return token
 
 
+class TokenServerUnavailable(typer.Exit):
+    """The token exchange failed because the server was unreachable or answered 5xx, not
+    because the session is invalid. Exits like typer.Exit; retrying callers may try again."""
+
+
 def exchange_refresh_token(project_slug: str) -> tuple[str, str, int]:
     """
     Exchanges the stored refresh token for a short-lived access token
@@ -146,10 +151,10 @@ def exchange_refresh_token(project_slug: str) -> tuple[str, str, int]:
                 print("[yellow]Please run 'accli login' to authenticate again.[/yellow]")
                 raise typer.Exit(1)
             print(f"[bold red]ERROR: Failed to authenticate/exchange refresh token: {e}[/bold red]")
-            raise typer.Exit(1)
+            raise TokenServerUnavailable(1)
         except Exception as e:
             print(f"[bold red]ERROR: Failed to authenticate/exchange refresh token: {e}[/bold red]")
-            raise typer.Exit(1)
+            raise TokenServerUnavailable(1)
 
 
 def get_access_token() -> str:
