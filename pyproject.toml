@@ -30,8 +30,8 @@ classifiers = [
     "Operating System :: OS Independent",
 ]
 
-[tool.setuptools]
-packages = ['accli']
+[tool.setuptools.packages.find]
+include = ["accli*"]  # accli and its subpackages, e.g. accli.windows_mount
 
 [tool.setuptools.package-data]
 accli = ["*.ps1", "*.png", "*.ico", "*.crt"]

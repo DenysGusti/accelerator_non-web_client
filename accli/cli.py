@@ -35,13 +35,6 @@ from . import internal_certs
 from .file_filter import UploadNotConfirmed, confirm_version_control, iter_selected_files
 from .version_checker import check_for_updates, get_upgrade_instruction
 from . import windows_mount
-from .windows_mount import (
-    cleanup_stuck_windows_mount_processes,
-    is_nfs_daemon_running,
-    is_windows_drive_mapped,
-    map_windows_network_drive,
-    stop_nfs_watcher,
-)
 
 warnings.filterwarnings('ignore')
 
@@ -1324,6 +1317,13 @@ def mount_start(
         print("[bold red]ERROR: Mode must be either 'bucket' or 'repo'.[/bold red]")
         raise typer.Exit(1)
 
+    if sys_name == "Windows":
+        windows_options = windows_mount.MountOptions(
+            project_slug=project_slug, server_url=server_url, mode=mode, read_only=read_only, overlay=overlay
+        )
+        # Starting the running mount again succeeds before any step that needs the network.
+        windows_mount.exit_if_already_mounted(windows_options, mount_point)
+
     # Validate project slug against backend before doing any heavy work
     print(f"[cyan]Validating project '{project_slug}'...[/cyan]")
     validate_project_slug(server_url, project_slug)
@@ -1378,12 +1378,8 @@ def mount_start(
     if sys_name == "Windows":
         hf_mount_bin = _resolve_hf_mount_binary("hf-mount-nfs")
         windows_mount.start_windows_mount(
-            project_slug=project_slug,
+            options=windows_options,
             mount_point_abs=mount_point_abs,
-            mode=mode,
-            overlay=overlay,
-            read_only=read_only,
-            server_url=server_url,
             token=token,
             db_path=os.path.normpath(get_db_path()),
             cache_base=cache_base,

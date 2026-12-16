@@ -40,17 +40,16 @@ def log(msg: str):
     try:
         log_file = Path.home() / ".accli" / "nfs_watcher.log"
         log_file.parent.mkdir(parents=True, exist_ok=True)
-        with open(log_file, "a", encoding="utf-8") as f:
+        with log_file.open("a", encoding="utf-8") as f:
             f.write(line + "\n")
     except Exception:
         pass
 
 
-def get_sync_names(mount_point: str):
+def get_sync_names(mount_point: str) -> tuple[str, str]:
     """Returns unique Named Mutex and Event names based on mount drive."""
-    drive = Path(mount_point).drive.upper().rstrip(":")
-    tag = drive if drive else "DEFAULT"
-    return f"Local\\accli_watcher_{tag}_mutex", f"Local\\accli_watcher_{tag}_stop"
+    drive = Path(mount_point).drive.upper().rstrip(":") or "DEFAULT"
+    return f"Local\\accli_watcher_{drive}_mutex", f"Local\\accli_watcher_{drive}_stop"
 
 
 def get_open_explorer_paths(script_path: Path, mount_point: str) -> list[str]:
@@ -80,7 +79,7 @@ def notify_explorer(script_path: Path, mount_point: str, path_str: str, removed_
     """Notifies Windows Shell and refreshes Explorer windows for path_str."""
     log(f"Broadcasting SHChangeNotify on '{path_str}'...")
     try:
-        shell32 = ctypes.windll.shell32
+        shell32 = ctypes.WinDLL("shell32")
         shell32.SHChangeNotify.argtypes = [ctypes.c_long, ctypes.c_uint, ctypes.c_wchar_p, ctypes.c_wchar_p]
         shell32.SHChangeNotify.restype = None
         if removed_dirs:

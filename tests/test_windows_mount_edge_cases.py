@@ -1,0 +1,289 @@
+"""Edge cases around ownership, partial failures and leftovers, run against ``FakeWindows``."""
+
+import json
+import unittest
+from dataclasses import replace
+from pathlib import Path
+from unittest import mock
+
+import typer
+
+from accli import windows_mount
+from accli.windows_mount import cleanup, ledger
+from accli.windows_mount.constants import MOUNT_EXE, MOUNT_TASK, UMOUNT_TASK
+from accli.windows_mount.ledger import MountOptions, MountRecord
+from accli.windows_mount.parsing import loopback_host_for
+from accli.windows_mount.state import DriveInspector, DriveState, drive_state
+
+from fake_windows import Drive, nfs_target
+from test_windows_mount_lifecycle import W_HOST, FakeWindowsTestCase
+
+SMB_H = "\\Device\\LanmanRedirector\\;H:000000000009f07d\\hdrive\\home$\\u141\\user"
+
+
+class TestStopNeverTouchesWhatIsNotOurs(FakeWindowsTestCase):
+    def test_refuses_foreign_letters_and_leaves_them_connected(self):
+        cases = [
+            ("the user's SMB home drive", lambda w: w.drives.__setitem__("H", Drive(targets=[SMB_H])), "H"),
+            ("an NFS share on a real server", lambda w: w.add_nfs_drive("H", "fileserver.corp"), "H"),
+            ("a disconnected SMB entry", lambda w: w.add_stale_persistent("H", "srv", provider="Microsoft Windows Network"), "H"),
+            ("a local disk", lambda w: None, "C"),
+        ]
+        for name, arrange, letter in cases:
+            with self.subTest(name):
+                self.setUp()
+                arrange(self.win)
+                before = (dict(self.win.drives), dict(self.win.persistent))
+                with self.assertRaises(typer.Exit):
+                    self.stop(f"{letter}:")
+                self.assertEqual((self.win.drives, self.win.persistent), before)
+                self.assertEqual(self.win.ran("net", "use"), [])
+                self.assertIn("not an Accelerator mount", self.output.getvalue())
+
+    def test_no_argument_does_not_bypass_the_check(self):
+        # No record and no config: stop defaults to W:, which here is the user's SMB drive.
+        self.win.drives["W"] = Drive(targets=[SMB_H.replace(";H:", ";W:")])
+        with self.assertRaises(typer.Exit):
+            self.stop()
+        self.assertIn("W", self.win.drives)
+        self.assertEqual(self.win.ran("net", "use"), [])
+
+    def test_refusal_points_at_the_active_mount(self):
+        self.start()
+        self.win.drives["H"] = Drive(targets=[SMB_H])
+        with self.assertRaises(typer.Exit):
+            self.stop("H:")
+        self.assertIn("accli mount stop W:", self.output.getvalue())
+        self.assertIsNotNone(self.win.daemon, "the live mount keeps running")
+
+
+class TestPartialFailures(FakeWindowsTestCase):
+    def test_inspector_queries_the_nfs_table_once(self):
+        # mount.exe can take seconds behind a wedged redirector; an unknown table (None) is cached too.
+        self.start()
+        self.win.drives["X"] = Drive(targets=[nfs_target("X", "127.1.2.3")])
+        for unknown in (False, True):
+            with self.subTest(table_unknown=unknown):
+                self.win.nfs_table_unknown = unknown
+                with mock.patch.object(self.win, "nfs_client_mounts", wraps=self.win.nfs_client_mounts) as query:
+                    inspector = DriveInspector(self.win)
+                    for letter in ("W", "X", "W", "X"):
+                        inspector.state(letter)
+                self.assertEqual(query.call_count, 1)
+
+    def test_stacked_dos_definitions_lose_only_the_loopback_link(self):
+        # DefineDosDevice can stack targets; removing ours re-exposes the one underneath.
+        self.win.drives["W"] = Drive(targets=[SMB_H, nfs_target("W", "127.0.0.1")])
+        self.assertEqual(cleanup.reclaim_all_orphaned(self.win), ["W:"])
+        self.assertEqual(self.win.drives["W"].targets, [SMB_H])
+        self.assertIs(drive_state(self.win, "W"), DriveState.FOREIGN)
+        self.assertEqual(windows_mount.find_available_windows_drive("W"), "X:")
+
+    def test_failed_symlink_removal_is_not_reported_as_reclaimed(self):
+        self.win.add_nfs_drive("W", "127.0.0.1", tracked=False)
+        self.win.remove_dos_device = lambda letter, target: False
+        self.assertEqual(cleanup.reclaim_all_orphaned(self.win), [])
+        self.assertIs(drive_state(self.win, "W"), DriveState.ORPHANED)
+
+    def test_hanging_mount_exe_is_reported_and_its_tools_killed(self):
+        self.win.start_daemon()
+        self.win.mount_hangs = True
+        ok, err = windows_mount.map_windows_network_drive("W:", max_attempts=2)
+        self.assertFalse(ok)
+        self.assertEqual(err, "mount.exe command timed out")
+        self.assertEqual(len(self.win.ran(MOUNT_EXE, "-o")), 2)
+        self.assertIn("mount.exe", self.win.killed_images)
+
+    def test_unc_cleanup_that_hangs_behind_a_wedged_daemon_still_ends_clean(self):
+        self.start()
+        original = self.win._net_use_delete
+
+        def net_use_delete(target):
+            if target.startswith("\\\\") and self.win.daemon is not None:
+                return None  # only the loopback UNC connection is stuck
+            return original(target)
+
+        self.win._net_use_delete = net_use_delete
+        self.stop("W:")
+        unc_calls = [c for c in self.win.ran("net", "use") if c[2].startswith("\\\\")]
+        self.assertEqual(len(unc_calls), 1 + 4, "first UNC call hangs, then all are retried after the kill")
+        self.assert_clean()
+
+    def test_task_that_cannot_start_the_daemon_fails_the_start_and_cleans_up(self):
+        self.win.daemon_crashes_on_start = True
+        with self.assertRaises(typer.Exit):
+            self.start()
+        self.assertIn(("run_task", UMOUNT_TASK), self.win.events)
+        self.assertIsNone(ledger.load(self.win))
+
+    def test_no_free_letter_exits_with_a_message(self):
+        for code in range(ord("D"), ord("Z") + 1):
+            self.win.drives[chr(code)] = Drive(targets=["\\Device\\HarddiskVolume9"])
+        with self.assertRaises(typer.Exit):
+            windows_mount.resolve_windows_start_mount_point(None, config_dir=self.config_dir)
+        self.assertIn("No available Windows drive letters", self.output.getvalue())
+
+    def test_unknown_nfs_table_on_stop_revives_instead_of_removing(self):
+        self.win.add_nfs_drive("W", W_HOST, tracked=False)
+        self.win.nfs_table_unknown = True
+        self.stop("W:")
+        self.assertEqual(self.win.removed_dos_devices, [])
+        self.assertIn(("run_task", MOUNT_TASK), self.win.events)
+        self.assertNotIn("W", self.win.drives)
+
+
+class TestStartIsIdempotent(FakeWindowsTestCase):
+    DEMO = MountOptions("demo", "https://acc.example")
+
+    def start_again(self, options=DEMO, drive=None):
+        """What `accli mount start` does when a mount runs: the no-op check, else the refusal."""
+        mount_point = Path(drive) if drive else None
+        with self.assertRaises(typer.Exit) as ctx:
+            windows_mount.exit_if_already_mounted(options, mount_point)
+            windows_mount.resolve_windows_start_mount_point(mount_point, config_dir=self.config_dir)
+        return ctx.exception.exit_code
+
+    def test_only_the_same_request_is_a_no_op(self):
+        cases = [
+            ("same request", self.DEMO, None, 0),
+            ("same request, letter spelled out", self.DEMO, "w", 0),
+            ("other letter", self.DEMO, "X:", 1),
+            ("read-only requested", replace(self.DEMO, read_only=True), None, 1),
+            ("overlay requested", replace(self.DEMO, overlay=True), None, 1),
+            ("other server", replace(self.DEMO, server_url="https://other.example"), None, 1),
+            ("other project", replace(self.DEMO, project_slug="other"), None, 1),
+        ]
+        for name, options, drive, exit_code in cases:
+            with self.subTest(name):
+                self.setUp()
+                self.start(project="demo")
+                mounts, daemon = len(self.win.ran(MOUNT_EXE)), self.win.daemon
+                self.assertEqual(self.start_again(options, drive), exit_code)
+                self.assertEqual(len(self.win.ran(MOUNT_EXE)), mounts, "nothing is mounted again")
+                self.assertIs(self.win.daemon, daemon)
+                self.assertIn("W", self.win.drives)
+
+    def test_a_mount_that_is_not_live_or_not_this_users_is_refused(self):
+        def drive_gone(win):
+            del win.drives["W"]
+
+        def record_lost(win):  # e.g. mounted by an older version: only ProgramData's config remains
+            ledger.clear(win)
+
+        for arrange in (drive_gone, record_lost):
+            with self.subTest(arrange.__name__):
+                self.setUp()
+                self.start(project="demo")
+                arrange(self.win)
+                self.assertEqual(self.start_again(), 1)
+
+    def test_cli_answers_before_any_network_step(self):
+        from typer.testing import CliRunner
+
+        from accli import cli
+
+        def already_mounted(options, mount_point):
+            raise typer.Exit(0)
+
+        with mock.patch("platform.system", return_value="Windows"), \
+                mock.patch.object(cli, "check_for_updates", return_value=(False, None)), \
+                mock.patch.object(cli, "get_token", return_value="token"), \
+                mock.patch.object(cli, "get_server_url", return_value="https://acc.example"), \
+                mock.patch.object(cli.windows_mount, "exit_if_already_mounted", side_effect=already_mounted) as check, \
+                mock.patch.object(cli, "validate_project_slug", side_effect=AssertionError("network")) as validate:
+            plain = CliRunner().invoke(cli.app, ["mount", "start", "demo"])
+            plain_options = check.call_args.args[0]
+            read_only = CliRunner().invoke(cli.app, ["mount", "start", "demo", "--read-only"])
+            read_only_options = check.call_args.args[0]
+        self.assertEqual((plain.exit_code, read_only.exit_code), (0, 0), plain.output + read_only.output)
+        self.assertEqual(plain_options, self.DEMO)
+        self.assertEqual(read_only_options, replace(self.DEMO, read_only=True), "each flag reaches its own field")
+        validate.assert_not_called()
+
+
+class TestUpgradeFromOlderVersions(FakeWindowsTestCase):
+    def write_config(self, **config):
+        (self.config_dir / "mount_config.json").write_text(json.dumps(config), encoding="utf-8")
+
+    def test_stop_without_a_record_uses_the_old_task_config(self):
+        # Mounted by a version without the per-user record: only ProgramData's config knows the letter.
+        self.win.start_daemon()
+        self.win.add_nfs_drive("X", loopback_host_for("X:"))
+        self.write_config(mount_point="X:", project_slug="p")
+        self.assertEqual(self.stop(), Path("X:"))
+        self.assert_clean("X")
+
+    def test_folder_mount_point_in_an_old_config_does_not_crash_stop(self):
+        self.write_config(mount_point="C:\\mnt\\proj", project_slug="p")
+        self.assertEqual(self.stop(), Path("W:"))
+        self.assertIn("Mount stopped successfully", self.output.getvalue())
+
+    def test_old_legacy_host_mapping_is_cleaned(self):
+        # Versions before the per-letter host mapped every drive to 127.0.0.1.
+        self.win.add_stale_persistent("W", "127.0.0.1")
+        self.stop("W:")
+        self.assertNotIn("W", self.win.persistent)
+
+
+class TestLedger(FakeWindowsTestCase):
+    def test_corrupt_or_foreign_records_are_harmless(self):
+        path = self.win.user_state_dir() / ledger.LEDGER_FILENAME
+        path.parent.mkdir(parents=True, exist_ok=True)
+        for content in ("{not json", "[]", json.dumps({"drive": "W:"})):
+            path.write_text(content, encoding="utf-8")
+            self.assertIsNone(ledger.load(self.win), content)
+        record = dict(drive="W:", host=W_HOST, project_slug="p", launch="task", future_field=1)
+        path.write_text(json.dumps(record), encoding="utf-8")
+        self.assertEqual(ledger.load(self.win).project_slug, "p", "unknown fields from newer accli are ignored")
+
+    def test_stopping_another_letter_keeps_the_record(self):
+        ledger.save(self.win, MountRecord(drive="X:", host=loopback_host_for("X:"), project_slug="p", launch="task"))
+        self.win.add_stale_persistent("W", W_HOST)
+        windows_mount.stop_windows_mount(Path("W:"))
+        self.assertEqual(ledger.load(self.win).drive, "X:")
+
+    def test_a_reused_daemon_pid_is_never_killed(self):
+        ledger.save(self.win, MountRecord(drive="W:", host=W_HOST, project_slug="p", launch="admin", daemon_pid=777))
+        self.win.processes[777] = "chrome.exe"
+        self.win.admin = True
+        self.win.tasks.clear()
+        windows_mount.stop_windows_mount(Path("W:"))
+        self.assertIn(777, self.win.processes)
+        self.assertNotIn(777, self.win.terminated_pids)
+
+
+class TestWatcher(FakeWindowsTestCase):
+    def pid_file(self) -> Path:
+        return self.win.user_state_dir() / "nfs_watcher.pid"
+
+    def test_start_records_the_pid_and_stop_ends_only_a_python_watcher(self):
+        windows_mount.start_nfs_watcher("W:", interval=30)
+        pid = int(self.pid_file().read_text(encoding="utf-8"))
+        cases = [("the watcher", "pythonw.exe", True), ("a reused PID", "explorer.exe", False)]
+        for name, image, killed in cases:
+            with self.subTest(name):
+                self.pid_file().parent.mkdir(parents=True, exist_ok=True)
+                self.pid_file().write_text(str(pid), encoding="utf-8")
+                self.win.processes[pid] = image
+                windows_mount.stop_nfs_watcher("W:")
+                self.assertEqual(pid not in self.win.processes, killed)
+                self.assertFalse(self.pid_file().exists())
+
+    def test_garbage_pid_file_is_removed(self):
+        self.pid_file().parent.mkdir(parents=True, exist_ok=True)
+        self.pid_file().write_text("not-a-pid", encoding="utf-8")
+        windows_mount.stop_nfs_watcher("W:")
+        self.assertFalse(self.pid_file().exists())
+        self.assertEqual(self.win.terminated_pids, [])
+
+
+class TestStatusEdges(FakeWindowsTestCase):
+    def test_daemon_without_a_record_or_table(self):
+        self.win.start_daemon()
+        self.win.nfs_client_table_text = lambda: None
+        windows_mount.print_windows_mount_status()
+        self.assertIn("hf-mount-nfs.exe process is running", self.output.getvalue())
+
+
+if __name__ == "__main__":
+    unittest.main()

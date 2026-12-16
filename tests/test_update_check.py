@@ -7,6 +7,8 @@ from typer.testing import CliRunner
 from accli import cli
 from accli._version import VERSION
 
+from fake_windows import FakeWindows
+
 
 class _FakeService:
     def get_job_logs(self, *args, **kwargs):
@@ -81,11 +83,10 @@ class TestUpdateCheckAllCommands(unittest.TestCase):
             patch.object(cli, "set_project_slug", lambda slug: None),
             patch.object(cli, "exchange_refresh_token", lambda slug: ("", "token", 0)),
             patch("platform.system", lambda: "Windows"),
-            patch.object(cli.windows_mount, "is_nfs_daemon_running", lambda: False),
-            patch.object(cli.windows_mount, "stop_nfs_watcher", lambda *a, **kw: None),
-            patch.object(cli.windows_mount, "is_windows_drive_mapped", lambda *a, **kw: False),
-            patch.object(cli.windows_mount, "cleanup_stuck_windows_mount_processes", lambda: None),
         ]
+        fake_windows = cli.windows_mount.use_system(FakeWindows())
+        fake_windows.__enter__()
+        self.addCleanup(fake_windows.__exit__, None, None, None)
         for p in self.patches:
             p.start()
 
