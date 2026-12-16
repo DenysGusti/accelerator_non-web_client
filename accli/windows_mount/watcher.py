@@ -78,9 +78,10 @@ def _end_recorded_watcher(system: WindowsSystem, pid_file: Path) -> None:
 
 def _names(system: WindowsSystem, mount_point: str, admin: bool) -> tuple[str, Path]:
     """
-    The watcher's stop event and PID file. An elevated watcher has its own: a normal session can
+    The watcher's stop event and PID file, per drive (one drive's stop must not end another's
+    watcher). An elevated watcher has its own: a normal session can
     neither open nor stop its objects (keep in step with nfs_watcher.get_sync_names).
     """
     drive = Path(mount_point).drive.upper().rstrip(":")
-    suffix = "_admin" if admin else ""
-    return f"Local\\accli_watcher_{drive or 'DEFAULT'}{suffix}_stop", system.user_state_dir() / f"nfs_watcher{suffix}.pid"
+    tag = (drive or "DEFAULT") + ("_admin" if admin else "")
+    return f"Local\\accli_watcher_{tag}_stop", system.user_state_dir() / f"nfs_watcher_{tag}.pid"

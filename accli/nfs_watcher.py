@@ -54,7 +54,7 @@ def get_sync_names(mount_point: str) -> tuple[str, str, Path]:
     drive = Path(mount_point).drive.upper().rstrip(":")
     suffix = "_admin" if ctypes.WinDLL("shell32").IsUserAnAdmin() else ""
     tag = (drive or "DEFAULT") + suffix
-    return f"Local\\accli_watcher_{tag}_mutex", f"Local\\accli_watcher_{tag}_stop", Path.home() / ".accli" / f"nfs_watcher{suffix}.pid"
+    return f"Local\\accli_watcher_{tag}_mutex", f"Local\\accli_watcher_{tag}_stop", Path.home() / ".accli" / f"nfs_watcher_{tag}.pid"
 
 
 def get_open_explorer_paths(script_path: Path, mount_point: str) -> list[str]:

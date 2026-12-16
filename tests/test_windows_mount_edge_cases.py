@@ -246,7 +246,7 @@ class TestStartIsIdempotent(FakeWindowsTestCase):
         # A second copy would exit on the mutex but first overwrite the PID file with its own,
         # soon dead, PID, which a later stop could find reused by another python.exe.
         self.start(project="demo")
-        pid_file = self.win.user_state_dir() / "nfs_watcher.pid"
+        pid_file = self.win.user_state_dir() / "nfs_watcher_W.pid"
         pid_before = pid_file.read_text(encoding="utf-8")
         self.win.live_events.add("Local\\accli_watcher_W_stop")
         spawned = len([e for e in self.win.events if e[0] == "spawn_detached"])
@@ -359,14 +359,14 @@ class TestLedger(FakeWindowsTestCase):
 
 class TestWatcher(FakeWindowsTestCase):
     def pid_file(self) -> Path:
-        return self.win.user_state_dir() / "nfs_watcher.pid"
+        return self.win.user_state_dir() / "nfs_watcher_W.pid"
 
     def test_an_elevated_watcher_neither_blocks_nor_is_mistaken_for_the_users(self):
         # A normal session can neither open nor stop an elevated watcher, which also cannot
         # refresh the user's Explorer: each elevation level runs and stops its own.
         self.win.live_events.add("Local\\accli_watcher_W_admin_stop")
         self.win.elevated_events.add("Local\\accli_watcher_W_admin_stop")
-        admin_pid_file = self.win.user_state_dir() / "nfs_watcher_admin.pid"
+        admin_pid_file = self.win.user_state_dir() / "nfs_watcher_W_admin.pid"
         admin_pid_file.parent.mkdir(parents=True, exist_ok=True)
         admin_pid_file.write_text("555", encoding="utf-8")
         self.win.processes[555] = "pythonw.exe"
@@ -408,10 +408,22 @@ class TestWatcher(FakeWindowsTestCase):
         windows_mount.stop_nfs_watcher("W:")
         self.assertNotIn("Local\\accli_watcher_W_stop", self.win.live_events, "an elevated stop ends it")
 
+    def test_stopping_one_drive_leaves_another_drives_watcher_alone(self):
+        for admin in (False, True):
+            with self.subTest(admin=admin):
+                self.setUp()
+                windows_mount.start_nfs_watcher("W:", interval=30)
+                pid = int(self.pid_file().read_text(encoding="utf-8"))
+                self.win.processes[pid] = "pythonw.exe"
+                self.win.admin = admin
+                windows_mount.stop_nfs_watcher("X:")
+                self.assertNotIn(pid, self.win.terminated_pids)
+                self.assertTrue(self.pid_file().is_file())
+
     def test_an_elevated_session_uses_the_elevated_names(self):
         self.win.admin = True
         windows_mount.start_nfs_watcher("W:", interval=30)
-        self.assertTrue((self.win.user_state_dir() / "nfs_watcher_admin.pid").is_file())
+        self.assertTrue((self.win.user_state_dir() / "nfs_watcher_W_admin.pid").is_file())
         self.assertFalse(self.pid_file().exists())
         windows_mount.stop_nfs_watcher("W:")
         self.assertIn(("signal_event", "Local\\accli_watcher_W_admin_stop"), self.win.events)
