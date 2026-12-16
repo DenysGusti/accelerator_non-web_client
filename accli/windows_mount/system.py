@@ -722,6 +722,24 @@ class WindowsSystem:
         except Exception:
             pass
 
+    def event_exists(self, name: str) -> bool:
+        """Whether a named event exists in this logon session (a watcher holds its stop event)."""
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            kernel32 = ctypes.WinDLL("kernel32")
+            kernel32.OpenEventW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
+            kernel32.OpenEventW.restype = wintypes.HANDLE
+            kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+            handle = kernel32.OpenEventW(0x00100000, False, name)  # SYNCHRONIZE
+            if not handle:
+                return False
+            kernel32.CloseHandle(handle)
+            return True
+        except Exception:
+            return False
+
     def signal_event(self, name: str) -> bool:
         """Set an existing named event (cooperative shutdown of the watcher). False if absent."""
         try:

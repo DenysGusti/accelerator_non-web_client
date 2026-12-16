@@ -288,11 +288,25 @@ def exit_if_already_mounted(options: MountOptions, mount_point: Optional[Path]) 
         or not _drive_answers(system, record)
     ):
         return
-    # The watcher may have died with an earlier logon session. Its per-drive mutex makes a second
-    # copy exit at once, so starting one is safe whether or not it still runs.
+    # The watcher may have died with an earlier logon session; this starts one only if none runs.
     start_nfs_watcher(record.drive, interval=30)
     print(f"[bold green][OK] Project '{options.project_slug}' is already mounted at [white]{record.drive}[/white].[/bold green]")
     raise typer.Exit(0)
+
+
+def _letter_taken_from_our_daemon(system: WindowsSystem, letter: str) -> bool:
+    """
+    This user's mount lost its letter to another drive (e.g. a login script's SMB share) while its
+    daemon still runs. Needs proof on both sides: the daemon is the one this user's record started,
+    and the NFS client no longer tracks the letter (an unreadable drive target is not proof).
+    """
+    record = ledger.load(system)
+    if record is None or normalize_drive_letter(record.drive) != letter:
+        return False
+    if record.daemon_pid is None or system.process_ids(DAEMON_IMAGE) != [record.daemon_pid]:
+        return False
+    table = system.nfs_client_mounts()
+    return table is not None and letter not in table and DriveInspector(system).state(letter) is DriveState.FOREIGN
 
 
 def _drive_answers(system: WindowsSystem, record: MountRecord) -> bool:
@@ -591,9 +605,8 @@ def resolve_windows_stop_mount_point(mount_point: Optional[Path], config_dir: Pa
         requested = _parse_drive_arg(mount_point)
 
     # `net use <letter> /delete` would disconnect whatever the letter is, e.g. the user's SMB home drive.
-    # Only the active mount's own letter may be stopped then, and only its daemon is ended.
-    taken_over = requested == active and is_nfs_daemon_running()
-    if DriveInspector(system).state(requested) is DriveState.FOREIGN and not taken_over:
+    # Only this user's own mount may be stopped then, and only its daemon is ended.
+    if DriveInspector(system).state(requested) is DriveState.FOREIGN and not _letter_taken_from_our_daemon(system, requested):
         print(f"[bold red]ERROR: Drive '{requested}:' is not an Accelerator mount; leaving it untouched.[/bold red]")
         if active and active != requested:
             print(f"[yellow]The active mount is at '{active}:': accli mount stop {active}:[/yellow]")
@@ -697,7 +710,7 @@ def stop_windows_mount(mount_point_abs: Path) -> None:
     hosts = (host, *LEGACY_LOOPBACK_HOSTS)
 
     # The letter may since have been taken by another drive (e.g. a login script's SMB share).
-    taken_over = DriveInspector(system).state(drive) is DriveState.FOREIGN
+    taken_over = _letter_taken_from_our_daemon(system, normalize_drive_letter(drive))
 
     stop_nfs_watcher(drive)
     if taken_over:

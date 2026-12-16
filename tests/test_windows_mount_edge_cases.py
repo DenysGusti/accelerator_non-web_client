@@ -70,6 +70,40 @@ class TestStopNeverTouchesWhatIsNotOurs(FakeWindowsTestCase):
         self.assertIsNone(ledger.load(self.win))
         self.assertIn("Mount stopped successfully", self.output.getvalue())
 
+    def test_a_letter_is_taken_over_only_with_proof(self):
+        # Without proof, W: may still be our mount (target unreadable) or another user's: refuse.
+        smb_w = SMB_H.replace(";H:", ";W:")
+
+        def target_unreadable(win):  # FOREIGN, but the NFS client still tracks W:
+            win.drives["W"] = Drive(targets=[])
+
+        def table_unknown(win):
+            win.drives["W"] = Drive(targets=[smb_w])
+            win.nfs_mounts.discard("W")
+            win.nfs_table_unknown = True
+
+        def not_this_users_mount(win):  # only ProgramData's config names W:
+            win.drives["W"] = Drive(targets=[smb_w])
+            win.nfs_mounts.discard("W")
+            ledger.clear(win)
+
+        def another_daemon(win):
+            win.drives["W"] = Drive(targets=[smb_w])
+            win.nfs_mounts.discard("W")
+            win.start_daemon()
+
+        for arrange in (target_unreadable, table_unknown, not_this_users_mount, another_daemon):
+            with self.subTest(arrange.__name__):
+                self.setUp()
+                self.start()
+                arrange(self.win)
+                daemon = self.win.daemon
+                for drive in (None, "W:"):
+                    with self.assertRaises(typer.Exit):
+                        self.stop(drive)
+                self.assertIs(self.win.daemon, daemon, "the daemon is left running")
+                self.assertEqual(self.win.terminated_pids, [])
+
     def test_refusal_points_at_the_active_mount(self):
         self.start()
         self.win.drives["H"] = Drive(targets=[SMB_H])
@@ -181,6 +215,18 @@ class TestStartIsIdempotent(FakeWindowsTestCase):
         self.assertEqual(len([e for e in self.win.events if e[0] == "spawn_detached"]), spawned + 1)
         self.assertNotIn("signal_event", [e[0] for e in self.win.events])
         self.assertEqual(self.win.terminated_pids, [])
+
+    def test_no_op_leaves_a_running_watcher_and_its_pid_file_alone(self):
+        # A second copy would exit on the mutex but first overwrite the PID file with its own,
+        # soon dead, PID, which a later stop could find reused by another python.exe.
+        self.start(project="demo")
+        pid_file = self.win.user_state_dir() / "nfs_watcher.pid"
+        pid_before = pid_file.read_text(encoding="utf-8")
+        self.win.live_events.add("Local\\accli_watcher_W_stop")
+        spawned = len([e for e in self.win.events if e[0] == "spawn_detached"])
+        self.assertEqual(self.start_again(), 0)
+        self.assertEqual(len([e for e in self.win.events if e[0] == "spawn_detached"]), spawned)
+        self.assertEqual(pid_file.read_text(encoding="utf-8"), pid_before)
 
     def test_a_mount_that_cannot_be_proven_working_is_refused(self):
         def table_unknown(win):

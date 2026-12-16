@@ -108,6 +108,8 @@ class FakeWindows:
         self.removed_dos_devices: List[str] = []
         self.events: List[tuple] = []
         self.terminated_pids: List[int] = []
+        self.live_events: Set[str] = set()
+        """Named events that exist in the session, e.g. a running watcher's stop event."""
         self.timeline: List[tuple] = []
         """Commands (``("cmd", argv)``) and events in the order they happened."""
         self._next_pid = 4000
@@ -398,6 +400,9 @@ class FakeWindows:
 
     def broadcast_drive_change(self, letter: str, arrival: bool) -> None:
         self._event(("broadcast", letter, arrival))
+
+    def event_exists(self, name: str) -> bool:
+        return name in self.live_events
 
     def signal_event(self, name: str) -> bool:
         self._event(("signal_event", name))

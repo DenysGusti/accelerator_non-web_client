@@ -19,6 +19,8 @@ def _watcher_script() -> Path:
 def start_nfs_watcher(mount_point: str, interval: int) -> None:
     """Start the watcher in the user session, detached from this console."""
     system = get_system()
+    if system.event_exists(_stop_event_name(mount_point)):
+        return  # one already runs for this drive; a second would exit on its mutex and leave a stale PID file
     python = Path(sys.executable)
     pythonw = python.parent / "pythonw.exe"
     executable = str(pythonw) if pythonw.is_file() else str(python)
@@ -50,7 +52,11 @@ def stop_nfs_watcher(mount_point: str) -> None:
     pid_file.unlink(missing_ok=True)
 
 
-def _signal_stop_event(system: WindowsSystem, mount_point: str) -> None:
+def _stop_event_name(mount_point: str) -> str:
     drive = Path(mount_point).drive.upper().rstrip(":")
-    if system.signal_event(f"Local\\accli_watcher_{drive or 'DEFAULT'}_stop"):
+    return f"Local\\accli_watcher_{drive or 'DEFAULT'}_stop"
+
+
+def _signal_stop_event(system: WindowsSystem, mount_point: str) -> None:
+    if system.signal_event(_stop_event_name(mount_point)):
         system.sleep(0.1)
