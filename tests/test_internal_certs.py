@@ -511,7 +511,8 @@ class TestCertificateFromServer(unittest.TestCase):
             internal_certs.refresh_from_server("https://acc.example", "tok")
         system_bundle = self.tmp / "system-ca.pem"
         system_bundle.write_text("# the system's trusted certificates\n")
-        with mock.patch.object(internal_certs, "_system_bundle", return_value=system_bundle):
+        # apply_cert_bundle() sets SSL_CERT_FILE for the process; restore it afterwards.
+        with mock.patch.object(internal_certs, "_system_bundle", return_value=system_bundle), mock.patch.dict(os.environ):
             text = internal_certs.apply_cert_bundle().read_text()
         self.assertIn("# the system's trusted certificates", text)  # system CAs kept
         self.assertIn(internal_certs.cert_path().read_text().strip(), text)  # old (shipped)
