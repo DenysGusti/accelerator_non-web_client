@@ -313,6 +313,76 @@ class TestWindowsWinFsp(unittest.TestCase):
             cmd = run_mock.call_args.args[0]
             self.assertIn("USERNAME eq alice", cmd)
 
+    def test_ensure_winfsp_installed_exits_3_on_1641_reboot_initiated(self):
+        class FakeResp:
+            def raise_for_status(self):
+                pass
+
+            def iter_content(self, chunk_size=65536):
+                yield b"msi-bytes"
+
+        import hashlib
+        fake_sha = hashlib.sha256(b"msi-bytes").hexdigest().upper()
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(windows_winfsp, "WINFSP_MSI_SHA256", fake_sha))
+            stack.enter_context(mock.patch.object(windows_winfsp, "is_winfsp_installed", return_value=False))
+            stack.enter_context(mock.patch.object(windows_winfsp.requests, "get", return_value=FakeResp()))
+            stack.enter_context(
+                mock.patch.object(
+                    windows_winfsp.subprocess,
+                    "run",
+                    return_value=subprocess.CompletedProcess(args=[], returncode=1641, stdout="", stderr=""),
+                )
+            )
+            with self.assertRaises(typer.Exit) as ctx:
+                windows_winfsp.ensure_winfsp_installed(no_prompt=False)
+        self.assertEqual(ctx.exception.exit_code, 3)
+
+    def test_stop_without_state_file_stops_winfsp_drive_when_stop_event_present_despite_nfs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            missing_state = Path(tmp) / "missing.json"
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch.object(windows_winfsp, "is_winfsp_process_running", side_effect=[True, False]))
+                stack.enter_context(mock.patch.object(windows_winfsp.windows_mount, "is_nfs_daemon_running", return_value=True))
+                stack.enter_context(mock.patch.object(windows_winfsp, "_is_winfsp_stop_event_present", return_value=True))
+                signal_mock = stack.enter_context(mock.patch.object(windows_winfsp, "_signal_winfsp_stop_event", return_value=True))
+                stack.enter_context(mock.patch.object(windows_winfsp.os.path, "exists", return_value=False))
+                self.assertTrue(windows_winfsp.stop_windows_winfsp_mount(Path("X:"), state_file=missing_state))
+            signal_mock.assert_called_once_with("X:")
+
+    def test_taskkill_im_fallback_includes_current_user_filter(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            missing_state = Path(tmp) / "missing.json"
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch.dict(windows_winfsp.os.environ, {"USERNAME": "alice"}))
+                stack.enter_context(mock.patch.object(windows_winfsp, "is_winfsp_process_running", return_value=True))
+                stack.enter_context(mock.patch.object(windows_winfsp.windows_mount, "is_nfs_daemon_running", return_value=False))
+                stack.enter_context(mock.patch.object(windows_winfsp, "_signal_winfsp_stop_event", return_value=False))
+                run_mock = stack.enter_context(
+                    mock.patch.object(
+                        windows_winfsp.subprocess,
+                        "run",
+                        return_value=subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr=""),
+                    )
+                )
+                stack.enter_context(mock.patch.object(windows_winfsp.os.path, "exists", return_value=False))
+                stack.enter_context(mock.patch.object(windows_winfsp.time, "sleep"))
+                self.assertTrue(windows_winfsp.stop_windows_winfsp_mount(None, state_file=missing_state, stop_timeout_secs=0.05))
+            cmds = [c.args[0] for c in run_mock.call_args_list]
+            self.assertEqual(
+                cmds,
+                [
+                    ["taskkill", "/IM", "hf-mount-winfsp.exe", "/FI", "USERNAME eq alice"],
+                    ["taskkill", "/F", "/IM", "hf-mount-winfsp.exe", "/FI", "USERNAME eq alice"],
+                ],
+            )
+
+    def test_xet_cache_base_dir_falls_back_to_home_on_permission_error(self):
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(xet_cache.platform, "system", return_value="Windows"))
+            stack.enter_context(mock.patch.object(Path, "mkdir", side_effect=PermissionError("denied")))
+            self.assertEqual(xet_cache.cache_base_dir(), Path.home() / ".accli" / "cache")
+
     def test_xet_cache_detects_winfsp_process_on_windows(self):
         def fake_run(cmd, *args, **kwargs):
             if "hf-mount-winfsp.exe" in cmd[-1]:

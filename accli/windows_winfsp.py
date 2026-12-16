@@ -81,6 +81,7 @@ def ensure_winfsp_installed(no_prompt: Optional[bool] = None) -> None:
         print(
             "[cyan]Run in an Administrator PowerShell: "
             f'$msi = "$env:TEMP\\winfsp.msi"; curl.exe -fsSL -o $msi "{WINFSP_MSI_URL}"; '
+            f'if ((Get-FileHash $msi -Algorithm SHA256).Hash -ne "{WINFSP_MSI_SHA256}") {{ throw "SHA256 mismatch" }}; '
             'Start-Process msiexec.exe -Wait -ArgumentList "/i `"$msi`" /qn ADDLOCAL=Core /norestart"[/cyan]'
         )
         raise typer.Exit(3)
@@ -141,14 +142,20 @@ def ensure_winfsp_installed(no_prompt: Optional[bool] = None) -> None:
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
-    reboot_codes = (3010, 1641)
-    if res.returncode not in (0, *reboot_codes):
+    if res.returncode == 1641:
+        print(
+            "[bold yellow]ACTION REQUIRED: WinFsp was installed and Windows has initiated a reboot. "
+            "Please run 'accli mount start' after the restart.[/bold yellow]"
+        )
+        raise typer.Exit(3)
+
+    if res.returncode not in (0, 3010):
         print(f"[bold red]ERROR: WinFsp installation did not complete (exit code {res.returncode}).[/bold red]")
         if res.stderr and res.stderr.strip():
             print(f"[red]{res.stderr.strip()}[/red]")
         raise typer.Exit(1)
 
-    if res.returncode in reboot_codes:
+    if res.returncode == 3010:
         if not is_winfsp_installed():
             print(
                 "[bold yellow]ACTION REQUIRED: WinFsp was installed, but Windows requires a reboot "
@@ -409,10 +416,19 @@ def start_windows_winfsp_mount(
         time.sleep(0.2)
 
     if not ready:
+        _signal_winfsp_stop_event(target_str)
         try:
-            proc.terminate()
+            proc.wait(timeout=2.0)
         except Exception:
-            pass
+            try:
+                proc.terminate()
+                proc.wait(timeout=3.0)
+            except Exception:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=2.0)
+                except Exception:
+                    pass
         print(f"[bold red][ERROR] Timed out waiting for WinFsp drive {target_str} to appear.[/bold red]")
         _print_log_tail(log_file)
         raise typer.Exit(1)
@@ -515,11 +531,15 @@ def stop_windows_winfsp_mount(
         return False
 
     active_mp = state.get("mount_point") if state else None
-    if not active_mp and windows_mount.is_nfs_daemon_running():
-        # Without a state file, do not kill an unknown WinFsp process when an NFS daemon is active
-        # (whether or not a mount point was passed).
-        return False
-    if mount_point is not None and active_mp:
+    if not active_mp:
+        # Without a state file: if a specific mount point was passed and its WinFsp stop event
+        # exists, handle it here; otherwise yield when an NFS daemon is running.
+        req_str = _normalize_drive_str(mount_point) if mount_point is not None else None
+        if req_str and _is_winfsp_stop_event_present(req_str):
+            pass
+        elif windows_mount.is_nfs_daemon_running():
+            return False
+    elif mount_point is not None:
         req = _normalize_drive_str(mount_point)
         if req.upper() != str(active_mp).upper():
             # Let the caller fall through to the NFS stop path for a different drive letter.
@@ -542,7 +562,11 @@ def stop_windows_winfsp_mount(
 
     # 2. Fall back to graceful taskkill, then force taskkill /F only as a last resort.
     if not graceful_exited:
-        target_args = ["/PID", str(pid)] if (pid_alive and isinstance(pid, int)) else ["/IM", "hf-mount-winfsp.exe"]
+        target_args = (
+            ["/PID", str(pid)]
+            if (pid_alive and isinstance(pid, int))
+            else ["/IM", "hf-mount-winfsp.exe", *_current_user_filter_args()]
+        )
         subprocess.run(
             ["taskkill", *target_args],
             capture_output=True,

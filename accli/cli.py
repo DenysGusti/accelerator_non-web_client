@@ -1338,12 +1338,20 @@ def mount_start(
     _, mount_access_token, _ = exchange_refresh_token(project_slug)
     xet_cache.check_gc_id(server_url, mount_access_token)
 
+    # On Windows, refuse to start a second mount BEFORE downloading/replacing binaries
+    # (otherwise replacing a running hf-mount-winfsp.exe can fail and mis-trigger fallback).
+    if sys_name == "Windows":
+        if windows_winfsp.is_winfsp_mount_running():
+            windows_winfsp.resolve_winfsp_start_mount_point(mount_point)
+        elif not use_fuse and windows_mount.is_nfs_daemon_running():
+            windows_mount.resolve_windows_start_mount_point(mount_point)
+
     # Ensure binaries are downloaded and cached.
     # If the user did not explicitly pass --fuse/--nfs on Windows and the requested version does
-    # not publish hf-mount-winfsp (e.g. older -b v0.14.0), fall back cleanly to Windows NFS.
+    # not publish hf-mount-winfsp (HTTP 404, e.g. older -b v0.14.0), fall back cleanly to NFS.
     try:
         mount_downloader.ensure_binaries(version=binary_version, use_fuse=use_fuse)
-    except Exception as e:
+    except mount_downloader.BinaryAssetNotFoundError as e:
         if sys_name == "Windows" and fuse is None and use_fuse:
             print(
                 f"[yellow]WinFsp binary is not available for version '{binary_version}' ({e}). "
@@ -1352,12 +1360,19 @@ def mount_start(
             use_fuse = False
             try:
                 mount_downloader.ensure_binaries(version=binary_version, use_fuse=False)
+            except typer.Exit:
+                raise
             except Exception as nfs_err:
                 print(f"[bold red]ERROR: Binary download/preparation failed: {nfs_err}[/bold red]")
                 raise typer.Exit(1)
         else:
             print(f"[bold red]ERROR: Binary download/preparation failed: {e}[/bold red]")
             raise typer.Exit(1)
+    except typer.Exit:
+        raise
+    except Exception as e:
+        print(f"[bold red]ERROR: Binary download/preparation failed: {e}[/bold red]")
+        raise typer.Exit(1)
 
     # Standardize mount_point and handle defaults / auto-selection
     if sys_name == "Windows" and use_fuse:
@@ -1391,19 +1406,8 @@ def mount_start(
     env["ACC_TOKEN"] = token
     cache_base = xet_cache.cache_base_dir()
     server_xet_cache_dir = xet_cache.xet_cache_dir(server_url)
-    try:
-        server_xet_cache_dir.mkdir(parents=True, exist_ok=True)
-        (cache_base / "hf-mount").mkdir(parents=True, exist_ok=True)
-    except PermissionError:
-        if sys_name == "Windows" and use_fuse:
-            # On shared PCs where another user owns C:\ProgramData\accli\cache, keep both
-            # hf-mount and xet caches together under the current user's profile.
-            cache_base = Path.home() / ".accli" / "cache"
-            server_xet_cache_dir = cache_base / "xet" / xet_cache._server_key(server_url)
-            server_xet_cache_dir.mkdir(parents=True, exist_ok=True)
-            (cache_base / "hf-mount").mkdir(parents=True, exist_ok=True)
-        else:
-            raise
+    server_xet_cache_dir.mkdir(parents=True, exist_ok=True)
+    (cache_base / "hf-mount").mkdir(parents=True, exist_ok=True)
     env["HF_XET_CACHE"] = str(server_xet_cache_dir)
     env["HF_HOME"] = str(cache_base)
     env["XDG_CACHE_HOME"] = str(cache_base)

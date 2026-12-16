@@ -15,6 +15,10 @@ BINARY_DIR = Path.home() / ".accli" / "bin"
 # Regex to safely validate version strings to prevent URL manipulation or directory traversal
 VERSION_REGEX = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+(?:-[a-zA-Z0-9_\-\.]+)?$")
 
+
+class BinaryAssetNotFoundError(FileNotFoundError):
+    """Raised when a requested release version does not publish the requested binary asset (HTTP 404)."""
+
 def get_platform_suffix():
     """Detects the current OS and CPU architecture and maps them to the release asset suffix."""
     sys_name = platform.system()
@@ -142,6 +146,16 @@ def ensure_binaries(version: str = DEFAULT_VERSION, use_fuse: bool = False):
                 dest_path.chmod(current_stat | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
             print(f"[bold green][OK] Successfully cached {bin_name}[/bold green]")
 
+        except requests.HTTPError as e:
+            if part_path.exists():
+                try:
+                    part_path.unlink()
+                except OSError:
+                    pass
+            if e.response is not None and e.response.status_code == 404:
+                raise BinaryAssetNotFoundError(f"{asset_name} not found in release {version} (HTTP 404)") from e
+            print(f"[bold red][ERROR] Failed to download {bin_name}: {e}[/bold red]")
+            raise typer.Exit(1)
         except Exception as e:
             if part_path.exists():
                 try:

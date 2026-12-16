@@ -45,9 +45,23 @@ SHARD_REJECTED_HINT = (
 # ---- Paths ----
 
 def cache_base_dir() -> Path:
-    """Base folder of accli's caches (same as `mount start` uses)."""
+    """
+    Base folder of accli's caches (shared by `mount start`, `copy`, `cache info`, `cache clear`).
+    On Windows, uses `C:/ProgramData/accli/cache` when writable, falling back to
+    `~/.accli/cache` if a non-admin user on a shared PC cannot write to ProgramData.
+    """
     if platform.system() == "Windows":
-        return Path("C:/ProgramData/accli/cache")
+        shared = Path("C:/ProgramData/accli/cache")
+        try:
+            shared.mkdir(parents=True, exist_ok=True)
+            probe = shared / f".accli-write-probe-{os.getpid()}"
+            probe.write_bytes(b"")
+            probe.unlink(missing_ok=True)
+            return shared
+        except PermissionError:
+            return Path.home() / ".accli" / "cache"
+        except OSError:
+            return shared
     return Path.home() / ".accli" / "cache"
 
 
