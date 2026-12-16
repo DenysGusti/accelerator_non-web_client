@@ -391,14 +391,10 @@ class TestWatcher(FakeWindowsTestCase):
 
     def test_an_elevated_stop_also_ends_the_users_watcher(self):
         # Access is one-way: an elevated session can open and end the normal watcher.
-        windows_mount.start_nfs_watcher("W:", interval=30)
-        self.win.live_events.add("Local\\accli_watcher_W_stop")
-        pid = int(self.pid_file().read_text(encoding="utf-8"))
-        self.win.processes[pid] = "pythonw.exe"
+        self.running_watcher()
         self.win.admin = True
         windows_mount.stop_nfs_watcher("W:")
-        self.assertNotIn("Local\\accli_watcher_W_stop", self.win.live_events, "signalled")
-        self.assertIn(pid, self.win.terminated_pids)
+        self.assertNotIn(self.EVENT, self.win.live_events, "signalled, and it exited")
         self.assertFalse(self.pid_file().exists())
         self.assertNotIn("administrator console", self.output.getvalue())
 
@@ -406,7 +402,13 @@ class TestWatcher(FakeWindowsTestCase):
         # Before the split, an elevated watcher used the normal names; a normal session cannot open them.
         self.win.live_events.add("Local\\accli_watcher_W_stop")
         self.win.elevated_events.add("Local\\accli_watcher_W_stop")
+        self.pid_file().parent.mkdir(parents=True, exist_ok=True)
+        self.pid_file().write_text("4242", encoding="utf-8")
+        self.win.processes[4242] = "python.exe"  # e.g. the user's own Python, reusing a stale PID
+        clock = self.win.clock
         windows_mount.stop_nfs_watcher("W:")
+        self.assertEqual(self.win.terminated_pids, [], "nothing is killed by a PID it cannot vouch for")
+        self.assertEqual(self.win.clock, clock, "and nothing is waited for")
         self.assertEqual(" ".join(self.output.getvalue().split()).count("still runs"), 1, "reported once")
         self.win.admin = True
         windows_mount.stop_nfs_watcher("W:")
@@ -424,17 +426,37 @@ class TestWatcher(FakeWindowsTestCase):
                 self.assertNotIn(pid, self.win.terminated_pids)
                 self.assertTrue(self.pid_file().is_file())
 
-    def test_start_records_the_pid_and_stop_ends_only_a_python_watcher(self):
+    EVENT = "Local\\accli_watcher_W_stop"
+
+    def running_watcher(self, busy=False, image="pythonw.exe") -> int:
         windows_mount.start_nfs_watcher("W:", interval=30)
         pid = int(self.pid_file().read_text(encoding="utf-8"))
+        self.win.live_events.add(self.EVENT)
+        self.win.processes[pid] = image
+        self.win.event_owners[pid] = self.EVENT
+        if busy:
+            self.win.busy_events.add(self.EVENT)
+        return pid
+
+    def test_a_watcher_that_exits_on_its_signal_is_never_killed(self):
+        # After it exits, its PID may already belong to another program.
+        pid = self.running_watcher()
+        windows_mount.stop_nfs_watcher("W:")
+        self.assertNotIn(self.EVENT, self.win.live_events)
+        self.assertEqual(self.win.terminated_pids, [])
+        self.assertFalse(self.pid_file().exists())
+        self.assertIn(pid, self.win.processes, "the fake keeps the process; only a kill would remove it")
+
+    def test_a_busy_watcher_is_ended_by_pid_only_if_the_pid_is_still_a_watcher(self):
         cases = [("the watcher", "pythonw.exe", True), ("a reused PID", "explorer.exe", False)]
         for name, image, killed in cases:
             with self.subTest(name):
-                self.pid_file().parent.mkdir(parents=True, exist_ok=True)
-                self.pid_file().write_text(str(pid), encoding="utf-8")
-                self.win.processes[pid] = image
+                self.setUp()
+                pid = self.running_watcher(busy=True, image=image)
                 windows_mount.stop_nfs_watcher("W:")
-                self.assertEqual(pid not in self.win.processes, killed)
+                self.assertEqual(pid in self.win.terminated_pids, killed)
+                self.assertEqual(self.EVENT in self.win.live_events, not killed)
+                self.assertEqual("still finishing" in self.output.getvalue(), not killed, "an unfinished stop is reported")
                 self.assertFalse(self.pid_file().exists())
 
     def test_garbage_pid_file_is_removed(self):

@@ -176,8 +176,13 @@ def run_watcher(mount_point: str, interval: float):
         log(f"Another watcher is already active for {drive_root} ({mutex_name}). Exiting.")
         sys.exit(0)
 
-    # 2. Named Event for clean cooperative shutdown
+    # 2. Named Event for clean cooperative shutdown. accli stops a watcher only through it (and kills
+    # one only while its event is still alive), so a watcher without it must not run.
     stop_event = kernel32.CreateEventW(None, True, False, stop_event_name)
+    if not stop_event:
+        log(f"Could not create the stop event {stop_event_name}. Exiting.")
+        kernel32.CloseHandle(mutex)
+        sys.exit(0)
 
     # 3. Write user-scoped fallback PID file
     try:
@@ -193,14 +198,11 @@ def run_watcher(mount_point: str, interval: float):
     try:
         while True:
             # Sleep via WaitForSingleObject: 0% CPU, immediate wakeup on stop signal
-            if stop_event:
-                wait_res = kernel32.WaitForSingleObject(stop_event, interval_ms)
-                if wait_res == WAIT_OBJECT_0:
-                    log("Stop event signaled. Gracefully exiting watcher.")
-                    break
-                if wait_res == WAIT_FAILED:
-                    time.sleep(interval_ms / 1000.0)
-            else:
+            wait_res = kernel32.WaitForSingleObject(stop_event, interval_ms)
+            if wait_res == WAIT_OBJECT_0:
+                log("Stop event signaled. Gracefully exiting watcher.")
+                break
+            if wait_res == WAIT_FAILED:
                 time.sleep(interval_ms / 1000.0)
 
             # If drive is unmounted or inaccessible, idle until available
@@ -249,10 +251,8 @@ def run_watcher(mount_point: str, interval: float):
                 pid_file.unlink()
         except Exception:
             pass
-        if stop_event:
-            kernel32.CloseHandle(stop_event)
-        if mutex:
-            kernel32.CloseHandle(mutex)
+        kernel32.CloseHandle(stop_event)
+        kernel32.CloseHandle(mutex)
         log("Watcher terminated.")
 
 

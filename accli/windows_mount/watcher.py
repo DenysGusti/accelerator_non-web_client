@@ -45,28 +45,28 @@ def start_nfs_watcher(mount_point: str, interval: int) -> None:
 
 
 def stop_nfs_watcher(mount_point: str) -> None:
-    """Ask the drive's watcher to exit (named event), then end it by PID if it still runs."""
+    """
+    Ask the drive's watcher to exit (named event) and wait for it. Only a watcher still running
+    after the wait is ended by PID: its event still exists, so the process and its PID are still
+    its own (a PID read after the watcher exited could belong to another program by now).
+    """
     system = get_system()
     stop_event, pid_file = _names(system, mount_point)
+    pid = _recorded_pid(pid_file)
+    pid_file.unlink(missing_ok=True)
     if system.signal_event(stop_event):
-        _wait_until_gone(system, stop_event)
+        if _wait_until_gone(system, stop_event):
+            return
+        # Still busy, e.g. inside a refresh of several seconds.
+        if pid and pid != os.getpid() and system.process_image(pid) in _WATCHER_IMAGES and system.terminate_process(pid):
+            if _wait_until_gone(system, stop_event):
+                return
+        print(f"[yellow]The Explorer watcher for {mount_point} is still finishing; if Explorer does not refresh "
+              "after the next mount, run 'accli mount start' again.[/yellow]")
     elif not system.is_admin() and system.event_exists(stop_event):
         # Older versions also started watchers from elevated sessions; only an elevated session reaches those.
         print("[yellow]A drive watcher started from an administrator console still runs; "
               "'accli mount stop' from an administrator console ends it.[/yellow]")
-    pid = _recorded_pid(pid_file)
-    # The PID may have been reused since the watcher started: only end a Python/accli process.
-    if pid and pid != os.getpid() and system.process_image(pid) in _WATCHER_IMAGES and system.terminate_process(pid):
-        _wait_until_gone(system, stop_event)
-    pid_file.unlink(missing_ok=True)
-
-
-def _wait_until_gone(system: WindowsSystem, stop_event: str, timeout: float = 2.0) -> None:
-    """The event lives until the watcher exits; a start right after a stop must not find it and skip."""
-    for _ in range(int(timeout / 0.1)):
-        if not system.event_exists(stop_event):
-            return
-        system.sleep(0.1)
 
 
 def _recorded_pid(pid_file: Path) -> int | None:
@@ -74,6 +74,15 @@ def _recorded_pid(pid_file: Path) -> int | None:
         return int(pid_file.read_text(encoding="utf-8").strip())
     except (OSError, ValueError):
         return None
+
+
+def _wait_until_gone(system: WindowsSystem, stop_event: str, timeout: float = 2.0) -> bool:
+    """Whether the event (and so the watcher holding it) is gone within ``timeout``."""
+    for _ in range(int(timeout / 0.1)):
+        if not system.event_exists(stop_event):
+            return True
+        system.sleep(0.1)
+    return not system.event_exists(stop_event)
 
 
 def _names(system: WindowsSystem, mount_point: str) -> tuple[str, Path]:
