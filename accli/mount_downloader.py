@@ -39,7 +39,7 @@ def get_platform_suffix():
 def get_binary_path(binary_name: str) -> Path:
     """Returns the local absolute path where the binary should be cached."""
     # Ensure binary_name is strictly an allowed filename
-    if binary_name not in ["hf-mount", "hf-mount-nfs", "hf-mount-fuse"]:
+    if binary_name not in ["hf-mount", "hf-mount-nfs", "hf-mount-fuse", "hf-mount-winfsp"]:
         raise ValueError("Invalid binary name requested")
     if platform.system() == "Windows":
         return BINARY_DIR / f"{binary_name}.exe"
@@ -83,7 +83,7 @@ def ensure_binaries(version: str = DEFAULT_VERSION, use_fuse: bool = False):
 
     sys_name = platform.system()
     if sys_name == "Windows":
-        required_binaries = ["hf-mount-nfs"]
+        required_binaries = ["hf-mount-winfsp"] if use_fuse else ["hf-mount-nfs"]
     else:
         required_binaries = ["hf-mount"]
         if use_fuse:

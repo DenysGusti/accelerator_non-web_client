@@ -33,6 +33,7 @@ from . import internal_certs
 from .file_filter import UploadNotConfirmed, confirm_version_control, iter_selected_files
 from .version_checker import check_for_updates, get_upgrade_instruction
 from . import windows_mount
+from . import windows_winfsp
 from .windows_mount import (
     cleanup_stuck_windows_mount_processes,
     is_nfs_daemon_running,
@@ -1291,7 +1292,7 @@ def mount_start(
     project_slug: Annotated[str, typer.Argument(help="Unique Accelerator project slug, bucket, or repository ID.")],
     mount_point: Annotated[Path, typer.Argument(help="Local directory path where the filesystem will be mounted. (Defaults: W: or first available drive on Windows, ~/accelerator/mnt/<project_slug> on Unix/Linux).")] = None,
     mode: Annotated[str, typer.Option("--mode", "-m", help="Mounting mode: 'bucket' (read-write, default) or 'repo' (read-only).")] = "bucket",
-    fuse: Annotated[bool, typer.Option("--fuse", "-f", help="Use FUSE backend instead of the default NFS backend.")] = False,
+    fuse: Annotated[Optional[bool], typer.Option("--fuse/--nfs", "-f", help="Use FUSE/WinFsp backend (default on Windows) or NFS backend (default on Unix/macOS).")] = None,
     overlay: Annotated[bool, typer.Option("--overlay", "-o", help="Enable overlay mode (local writes only, remote read-only).")] = False,
     read_only: Annotated[bool, typer.Option("--read-only", "-r", help="Force read-only mount.")] = False,
     binary_version: Annotated[str, typer.Option("--binary-version", "-b", help="Specific hf-mount release version to download.")] = mount_downloader.DEFAULT_VERSION,
@@ -1305,6 +1306,7 @@ def mount_start(
     import subprocess
 
     sys_name = platform.system()
+    use_fuse = (sys_name == "Windows") if fuse is None else fuse
 
     # Get credentials
     try:
@@ -1338,13 +1340,16 @@ def mount_start(
 
     # Ensure binaries are downloaded and cached
     try:
-        mount_downloader.ensure_binaries(version=binary_version, use_fuse=fuse)
+        mount_downloader.ensure_binaries(version=binary_version, use_fuse=use_fuse)
     except Exception as e:
         print(f"[bold red]ERROR: Binary download/preparation failed: {e}[/bold red]")
         raise typer.Exit(1)
 
     # Standardize mount_point and handle defaults / auto-selection
-    if sys_name == "Windows":
+    if sys_name == "Windows" and use_fuse:
+        windows_winfsp.ensure_winfsp_installed()
+        mount_point_abs = windows_winfsp.resolve_winfsp_start_mount_point(mount_point)
+    elif sys_name == "Windows":
         mount_point_abs = windows_mount.resolve_windows_start_mount_point(mount_point)
     else:
         if mount_point is None:
@@ -1357,9 +1362,9 @@ def mount_start(
 
     # Reads from a mount may go directly to IIASA's internal storage, now or after the computer
     # moves onto the IIASA network, so a mount always needs the certificate.
-    # On Windows, run enable_windows_nfs_features() BEFORE creating C:\ProgramData\accli\cache
+    # On Windows NFS, run enable_windows_nfs_features() BEFORE creating C:\ProgramData\accli\cache
     # so ProgramData ACLs are configured first for non-admin users.
-    if sys_name == "Windows":
+    if sys_name == "Windows" and not use_fuse:
         enable_windows_nfs_features()
     else:
         require_storage_cert(server_url, always=True)
@@ -1370,13 +1375,33 @@ def mount_start(
     env["ACC_ENDPOINT"] = server_url
     env["ACC_CAS_ENDPOINT"] = f"{server_url.rstrip('/')}/api/xet-cas"
     env["ACC_TOKEN"] = token
-    cache_base = Path("C:/ProgramData/accli/cache") if sys_name == "Windows" else Path.home() / ".accli" / "cache"
+    cache_base = (
+        Path("C:/ProgramData/accli/cache")
+        if (sys_name == "Windows" and not use_fuse)
+        else Path.home() / ".accli" / "cache"
+    )
     server_xet_cache_dir = xet_cache.xet_cache_dir(server_url)
     server_xet_cache_dir.mkdir(parents=True, exist_ok=True)
     (cache_base / "hf-mount").mkdir(parents=True, exist_ok=True)
     env["HF_XET_CACHE"] = str(server_xet_cache_dir)
     env["HF_HOME"] = str(cache_base)
     env["XDG_CACHE_HOME"] = str(cache_base)
+
+    if sys_name == "Windows" and use_fuse:
+        hf_mount_bin = _resolve_hf_mount_binary("hf-mount-winfsp")
+        windows_winfsp.start_windows_winfsp_mount(
+            project_slug=project_slug,
+            mount_point_abs=mount_point_abs,
+            mode=mode,
+            overlay=overlay,
+            read_only=read_only,
+            server_url=server_url,
+            db_path=os.path.normpath(get_db_path()),
+            cache_base=cache_base,
+            hf_mount_bin=hf_mount_bin,
+            env=env,
+        )
+        return
 
     if sys_name == "Windows":
         hf_mount_bin = _resolve_hf_mount_binary("hf-mount-nfs")
@@ -1399,7 +1424,7 @@ def mount_start(
     # Unix FUSE / NFS Daemonizer Setup
     hf_mount_bin = _resolve_hf_mount_binary("hf-mount")
     args = [str(hf_mount_bin), "start"]
-    if fuse:
+    if use_fuse:
         args.extend(["--fuse", "--advanced-writes"])
 
     args.extend(["--token-file", get_db_path(), "--hub-endpoint", server_url, mode, project_slug, str(mount_point_abs)])
@@ -1443,6 +1468,8 @@ def mount_stop(
     sys_name = platform.system()
 
     if sys_name == "Windows":
+        if windows_winfsp.stop_windows_winfsp_mount(mount_point):
+            return
         mount_point_abs = windows_mount.resolve_windows_stop_mount_point(mount_point)
         windows_mount.stop_windows_mount(mount_point_abs)
         return
@@ -1499,7 +1526,9 @@ def mount_status(
 
     sys_name = platform.system()
     if sys_name == "Windows":
-        windows_mount.print_windows_mount_status()
+        winfsp_active = windows_winfsp.print_windows_winfsp_status()
+        if not winfsp_active or windows_mount.is_nfs_daemon_running():
+            windows_mount.print_windows_mount_status()
         return
 
     # Ensure binaries are downloaded and cached (Unix)

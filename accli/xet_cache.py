@@ -197,11 +197,14 @@ def _active_uploads() -> list[int]:
 
 def _mount_running() -> bool:
     if platform.system() == "Windows":
-        try:
-            res = subprocess.run(["tasklist", "/FI", "IMAGENAME eq hf-mount-nfs.exe"], capture_output=True, text=True, errors="replace")
-            return "hf-mount-nfs.exe" in (res.stdout or "")
-        except Exception:
-            return False
+        for exe in ("hf-mount-winfsp.exe", "hf-mount-nfs.exe"):
+            try:
+                res = subprocess.run(["tasklist", "/FI", f"IMAGENAME eq {exe}"], capture_output=True, text=True, errors="replace")
+                if exe in (res.stdout or ""):
+                    return True
+            except Exception:
+                continue
+        return False
     try:
         res = subprocess.run(["pgrep", "-f", "hf-mount"], capture_output=True, text=True)
         return res.returncode == 0

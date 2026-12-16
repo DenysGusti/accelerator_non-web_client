@@ -1,0 +1,456 @@
+"""Windows WinFsp mount lifecycle, one-time MSI setup, and status helpers."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+from typing import Dict, Optional
+
+import requests
+import typer
+from rich import print
+
+from . import windows_mount
+
+WINFSP_MSI_URL = "https://github.com/winfsp/winfsp/releases/download/v2.2/winfsp-2.2.26323.msi"
+WINFSP_STATE_FILE = Path.home() / ".accli" / "winfsp_mount.json"
+WINFSP_LOG_FILE = Path.home() / ".accli" / "winfsp_mount.log"
+WINFSP_READY_TIMEOUT_SECS = 20.0
+WINFSP_STOP_TIMEOUT_SECS = 5.0
+CREATE_NO_WINDOW = 0x08000000
+DETACHED_PROCESS = 0x00000008
+CREATE_NEW_PROCESS_GROUP = 0x00000200
+
+
+def _winfsp_dll_name() -> str:
+    return "winfsp-x64.dll"
+
+
+def is_winfsp_installed() -> bool:
+    """Return True if the WinFsp runtime DLL is installed on this Windows machine."""
+    dll_name = _winfsp_dll_name()
+    try:
+        import winreg
+
+        for subkey in ("SOFTWARE\\WOW6432Node\\WinFsp", "SOFTWARE\\WinFsp"):
+            try:
+                with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, subkey, 0, winreg.KEY_READ) as key:
+                    install_dir, _ = winreg.QueryValueEx(key, "InstallDir")
+                    if isinstance(install_dir, str) and (Path(install_dir) / "bin" / dll_name).is_file():
+                        return True
+            except OSError:
+                continue
+    except Exception:
+        pass
+
+    for fallback in (
+        Path("C:/Program Files (x86)/WinFsp/bin") / dll_name,
+        Path("C:/Program Files/WinFsp/bin") / dll_name,
+    ):
+        if fallback.is_file():
+            return True
+    return False
+
+
+def ensure_winfsp_installed(no_prompt: Optional[bool] = None) -> None:
+    """
+    Ensure WinFsp is installed for Windows FUSE mounts.
+    If missing, downloads the signed WinFsp MSI and installs it silently with a single UAC prompt
+    (unless ACCLI_NO_PROMPT=1, in which case it exits with code 3 and an ACTION REQUIRED message).
+    """
+    if is_winfsp_installed():
+        return
+
+    if no_prompt is None:
+        no_prompt = os.environ.get("ACCLI_NO_PROMPT", "").strip().lower() in ("1", "true", "yes")
+
+    if no_prompt:
+        print(
+            "[bold yellow]ACTION REQUIRED: WinFsp must be installed once (administrator prompt) "
+            "for Windows FUSE mounts.[/bold yellow]"
+        )
+        print(
+            "[cyan]Run in an Administrator PowerShell: "
+            f"curl.exe -fsSL -o $env:TEMP\\winfsp.msi \"{WINFSP_MSI_URL}\"; "
+            "Start-Process msiexec.exe -Wait -ArgumentList '/i \"' + $env:TEMP + '\\winfsp.msi\" /qn ADDLOCAL=Core /norestart'[/cyan]"
+        )
+        raise typer.Exit(3)
+
+    print("[cyan]WinFsp is not installed. Downloading signed WinFsp installer (one-time setup)...[/cyan]")
+    msi_path = Path(tempfile.gettempdir()) / "winfsp-setup.msi"
+    try:
+        resp = requests.get(WINFSP_MSI_URL, stream=True, timeout=60)
+        resp.raise_for_status()
+        with open(msi_path, "wb") as f:
+            for chunk in resp.iter_content(chunk_size=65536):
+                if chunk:
+                    f.write(chunk)
+    except Exception as e:
+        print(f"[bold red]ERROR: Failed to download WinFsp installer: {e}[/bold red]")
+        raise typer.Exit(1)
+
+    print("[yellow]Approve the Windows administrator prompt to install WinFsp (one-time)...[/yellow]")
+    escaped_msi = str(msi_path).replace("'", "''")
+    ps_cmd = (
+        f"$p = Start-Process msiexec.exe -Verb RunAs -Wait -PassThru "
+        f"-ArgumentList '/i \"{escaped_msi}\" /qn ADDLOCAL=Core /norestart'; "
+        f"exit $p.ExitCode"
+    )
+    try:
+        res = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", ps_cmd],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=180,
+        )
+    except Exception as e:
+        print(f"[bold red]ERROR: WinFsp installation failed: {e}[/bold red]")
+        raise typer.Exit(1)
+    finally:
+        try:
+            msi_path.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+    if res.returncode != 0 or not is_winfsp_installed():
+        print(f"[bold red]ERROR: WinFsp installation did not complete (exit code {res.returncode}).[/bold red]")
+        if res.stderr and res.stderr.strip():
+            print(f"[red]{res.stderr.strip()}[/red]")
+        raise typer.Exit(1)
+
+    print("[bold green][OK] WinFsp installed successfully.[/bold green]")
+
+
+def is_pid_running(pid: int) -> bool:
+    """Return True if a Windows process with the given PID is currently alive."""
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.windll.kernel32
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        STILL_ACTIVE = 259
+        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if not handle:
+            return False
+        try:
+            exit_code = wintypes.DWORD(0)
+            if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                return exit_code.value == STILL_ACTIVE
+            return False
+        finally:
+            kernel32.CloseHandle(handle)
+    except Exception:
+        try:
+            res = subprocess.run(
+                ["tasklist", "/FI", f"PID eq {pid}"],
+                capture_output=True,
+                text=True,
+                errors="replace",
+                timeout=5,
+            )
+            return str(pid) in (res.stdout or "")
+        except Exception:
+            return False
+
+
+def is_winfsp_process_running() -> bool:
+    """Return True if any hf-mount-winfsp.exe process is running."""
+    try:
+        res = subprocess.run(
+            ["tasklist", "/FI", "IMAGENAME eq hf-mount-winfsp.exe"],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=5,
+        )
+        return "hf-mount-winfsp.exe" in (res.stdout or "")
+    except Exception:
+        return False
+
+
+def load_winfsp_state(state_file: Path = WINFSP_STATE_FILE) -> Optional[dict]:
+    """Load the persisted WinFsp mount state JSON, or return None if missing/corrupt."""
+    if not state_file.is_file():
+        return None
+    try:
+        data = json.loads(state_file.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def save_winfsp_state(state: dict, state_file: Path = WINFSP_STATE_FILE) -> None:
+    state_file.parent.mkdir(parents=True, exist_ok=True)
+    state_file.write_text(json.dumps(state, indent=2), encoding="utf-8")
+
+
+def clear_winfsp_state(state_file: Path = WINFSP_STATE_FILE) -> None:
+    try:
+        state_file.unlink(missing_ok=True)
+    except Exception:
+        pass
+
+
+def is_winfsp_mount_running(state_file: Path = WINFSP_STATE_FILE) -> bool:
+    """Return True if an accli WinFsp mount daemon is currently running."""
+    state = load_winfsp_state(state_file)
+    if state and is_pid_running(state.get("pid", -1)):
+        return True
+    return is_winfsp_process_running()
+
+
+def _normalize_drive_str(mount_point: Path) -> str:
+    s = str(mount_point).strip().rstrip("\\/")
+    if re.match(r"^[a-zA-Z]$", s):
+        return f"{s.upper()}:"
+    if re.match(r"^[a-zA-Z]:$", s):
+        return s.upper()
+    return s
+
+
+def resolve_winfsp_start_mount_point(
+    mount_point: Optional[Path],
+    state_file: Path = WINFSP_STATE_FILE,
+) -> Path:
+    """Ensure no WinFsp mount is already running and choose/validate the target drive letter."""
+    if is_winfsp_mount_running(state_file):
+        state = load_winfsp_state(state_file)
+        active_msg = ""
+        if state:
+            active_msg = f" for project '{state.get('project_slug')}' at '{state.get('mount_point')}'"
+        print(f"[bold red]ERROR: A WinFsp mount is already running{active_msg}.[/bold red]")
+        print("[yellow]Please run 'accli mount stop' to unmount before starting a new mount.[/yellow]")
+        raise typer.Exit(1)
+
+    if mount_point is None:
+        try:
+            drive = windows_mount.find_available_windows_drive("W")
+            print(f"[cyan]No mount point specified. Selected available drive letter: [bold white]{drive}[/bold white][/cyan]")
+            return Path(drive)
+        except Exception as e:
+            print(f"[bold red]ERROR: {e}[/bold red]")
+            raise typer.Exit(1)
+
+    mount_point_str = str(mount_point).strip()
+    if re.match(r"^[a-zA-Z]:?[\\/]*$", mount_point_str):
+        drive_letter = mount_point_str[0].upper()
+        if windows_mount.is_windows_drive_mapped(drive_letter):
+            print(f"[yellow]Warning: Drive '{drive_letter}:' is already in use.[/yellow]")
+            try:
+                fallback = windows_mount.find_available_windows_drive("W")
+                print(f"[cyan]Falling back to first available drive: [bold white]{fallback}[/bold white][/cyan]")
+                return Path(fallback)
+            except Exception as e:
+                print(f"[bold red]ERROR: Drive is in use and no alternative could be found: {e}[/bold red]")
+                raise typer.Exit(1)
+        return Path(f"{drive_letter}:")
+
+    return mount_point.resolve()
+
+
+def _print_log_tail(log_file: Path, lines: int = 20) -> None:
+    if not log_file.is_file():
+        return
+    try:
+        content = log_file.read_text(encoding="utf-8", errors="replace").splitlines()
+        if content:
+            print(f"[yellow]--- Last {min(len(content), lines)} lines of {log_file} ---[/yellow]")
+            for line in content[-lines:]:
+                print(f"[red]{line}[/red]")
+    except Exception:
+        pass
+
+
+def start_windows_winfsp_mount(
+    *,
+    project_slug: str,
+    mount_point_abs: Path,
+    mode: str,
+    overlay: bool,
+    read_only: bool,
+    server_url: str,
+    db_path: str,
+    cache_base: Path,
+    hf_mount_bin: Path,
+    env: Dict[str, str],
+    state_file: Path = WINFSP_STATE_FILE,
+    log_file: Path = WINFSP_LOG_FILE,
+    ready_timeout_secs: float = WINFSP_READY_TIMEOUT_SECS,
+) -> None:
+    """Spawn hf-mount-winfsp.exe detached in the user session (no admin rights required)."""
+    target_str = _normalize_drive_str(mount_point_abs)
+    drive_root = f"{target_str}\\" if re.match(r"^[a-zA-Z]:$", target_str) else target_str
+
+    args = [
+        str(hf_mount_bin),
+        "--token-file", db_path,
+        "--hub-endpoint", server_url,
+        "--cache-dir", str(cache_base / "hf-mount"),
+        "--advanced-writes",
+        mode,
+        project_slug,
+        target_str,
+    ]
+    if overlay:
+        args.append("--overlay")
+    if read_only:
+        args.append("--read-only")
+
+    spawn_env = env.copy()
+    spawn_env["HF_MOUNT_VOLUME_LABEL"] = f"Accelerator ({project_slug})"
+
+    log_file.parent.mkdir(parents=True, exist_ok=True)
+    print(
+        f"[bold cyan]Starting Windows WinFsp mount for project '[white]{project_slug}[/white]' "
+        f"at '[white]{target_str}[/white]'...[/bold cyan]"
+    )
+
+    try:
+        log_handle = open(log_file, "wb")
+    except Exception as e:
+        print(f"[bold red]ERROR: Could not open mount log file {log_file}: {e}[/bold red]")
+        raise typer.Exit(1)
+
+    try:
+        creationflags = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
+        proc = subprocess.Popen(
+            args,
+            env=spawn_env,
+            stdin=subprocess.DEVNULL,
+            stdout=log_handle,
+            stderr=subprocess.STDOUT,
+            creationflags=creationflags,
+            close_fds=True,
+        )
+    except Exception as e:
+        log_handle.close()
+        print(f"[bold red]ERROR: Failed to start hf-mount-winfsp.exe: {e}[/bold red]")
+        raise typer.Exit(1)
+    finally:
+        try:
+            log_handle.close()
+        except Exception:
+            pass
+
+    deadline = time.monotonic() + ready_timeout_secs
+    ready = False
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            print(f"[bold red][ERROR] WinFsp mount exited early (exit code {proc.returncode}).[/bold red]")
+            _print_log_tail(log_file)
+            raise typer.Exit(1)
+        if os.path.exists(drive_root):
+            ready = True
+            break
+        time.sleep(0.2)
+
+    if not ready:
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+        print(f"[bold red][ERROR] Timed out waiting for WinFsp drive {target_str} to appear.[/bold red]")
+        _print_log_tail(log_file)
+        raise typer.Exit(1)
+
+    save_winfsp_state(
+        {
+            "pid": proc.pid,
+            "mount_point": target_str,
+            "project_slug": project_slug,
+            "server_url": server_url,
+            "log_file": str(log_file),
+            "backend": "winfsp",
+        },
+        state_file=state_file,
+    )
+    print(f"[bold green][OK] WinFsp mount ready at {target_str} (PID: {proc.pid})![/bold green]")
+    print("[cyan]Use 'accli mount stop' to unmount the drive.[/cyan]")
+
+
+def stop_windows_winfsp_mount(
+    mount_point: Optional[Path] = None,
+    state_file: Path = WINFSP_STATE_FILE,
+    stop_timeout_secs: float = WINFSP_STOP_TIMEOUT_SECS,
+) -> bool:
+    """
+    Stop a running WinFsp mount daemon.
+    Returns True if a WinFsp mount was found and stopped; False if no WinFsp mount was active.
+    """
+    state = load_winfsp_state(state_file)
+    pid = state.get("pid") if state else None
+    pid_alive = is_pid_running(pid) if isinstance(pid, int) else False
+    proc_alive = pid_alive or is_winfsp_process_running()
+
+    if not proc_alive:
+        if state is not None:
+            clear_winfsp_state(state_file)
+        return False
+
+    active_mp = state.get("mount_point") if state else None
+    if mount_point is not None and active_mp:
+        req = _normalize_drive_str(mount_point)
+        if req.upper() != str(active_mp).upper():
+            print(f"[bold red]ERROR: You requested to stop '{req}', but the active WinFsp mount is at '{active_mp}'.[/bold red]")
+            print(f"[yellow]To stop it, please run: accli mount stop {active_mp}[/yellow]")
+            raise typer.Exit(1)
+
+    target_str = str(active_mp) if active_mp else (_normalize_drive_str(mount_point) if mount_point else "W:")
+    drive_root = f"{target_str}\\" if re.match(r"^[a-zA-Z]:$", target_str) else target_str
+    print(f"[bold cyan]Stopping WinFsp mount at '[white]{target_str}[/white]'...[/bold cyan]")
+
+    if pid_alive and isinstance(pid, int):
+        subprocess.run(
+            ["taskkill", "/F", "/PID", str(pid)],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            creationflags=CREATE_NO_WINDOW,
+        )
+    else:
+        subprocess.run(
+            ["taskkill", "/F", "/IM", "hf-mount-winfsp.exe"],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            creationflags=CREATE_NO_WINDOW,
+        )
+
+    deadline = time.monotonic() + stop_timeout_secs
+    while time.monotonic() < deadline:
+        if not os.path.exists(drive_root):
+            break
+        time.sleep(0.15)
+
+    clear_winfsp_state(state_file)
+    if not os.path.exists(drive_root):
+        print("[bold green][OK] Mount stopped successfully.[/bold green]")
+    else:
+        print(f"[yellow]WinFsp process terminated, but {target_str} is still detaching.[/yellow]")
+    return True
+
+
+def print_windows_winfsp_status(state_file: Path = WINFSP_STATE_FILE) -> bool:
+    """Print active WinFsp mount status. Returns True if a WinFsp mount is running."""
+    state = load_winfsp_state(state_file)
+    pid = state.get("pid") if state else None
+    if state and isinstance(pid, int) and is_pid_running(pid):
+        mp = state.get("mount_point", "W:")
+        slug = state.get("project_slug", "unknown")
+        print("[bold cyan]Active WinFsp mount on Windows:[/bold cyan]")
+        print(f"  {mp}  project={slug}  pid={pid}  backend=winfsp")
+        return True
+    if is_winfsp_process_running():
+        print("[bold cyan]Active WinFsp mount on Windows:[/bold cyan]")
+        print("  hf-mount-winfsp.exe is running in the background.")
+        return True
+    return False
