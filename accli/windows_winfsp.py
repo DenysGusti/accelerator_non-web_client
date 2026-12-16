@@ -78,8 +78,8 @@ def ensure_winfsp_installed(no_prompt: Optional[bool] = None) -> None:
         )
         print(
             "[cyan]Run in an Administrator PowerShell: "
-            f"curl.exe -fsSL -o $env:TEMP\\winfsp.msi \"{WINFSP_MSI_URL}\"; "
-            "Start-Process msiexec.exe -Wait -ArgumentList '/i \"' + $env:TEMP + '\\winfsp.msi\" /qn ADDLOCAL=Core /norestart'[/cyan]"
+            f'$msi = "$env:TEMP\\winfsp.msi"; curl.exe -fsSL -o $msi "{WINFSP_MSI_URL}"; '
+            'Start-Process msiexec.exe -Wait -ArgumentList "/i `"$msi`" /qn ADDLOCAL=Core /norestart"[/cyan]'
         )
         raise typer.Exit(3)
 
@@ -132,48 +132,48 @@ def ensure_winfsp_installed(no_prompt: Optional[bool] = None) -> None:
         except Exception:
             pass
 
-    if res.returncode != 0 or not is_winfsp_installed():
+    reboot_codes = (3010, 1641)
+    if res.returncode not in (0, *reboot_codes):
         print(f"[bold red]ERROR: WinFsp installation did not complete (exit code {res.returncode}).[/bold red]")
         if res.stderr and res.stderr.strip():
             print(f"[red]{res.stderr.strip()}[/red]")
         raise typer.Exit(1)
 
+    if res.returncode in reboot_codes:
+        if not is_winfsp_installed():
+            print(
+                "[bold yellow]ACTION REQUIRED: WinFsp was installed, but Windows requires a reboot "
+                "before mounting. Please restart your computer and run 'accli mount start' again.[/bold yellow]"
+            )
+            raise typer.Exit(3)
+        print("[yellow]WinFsp installed (Windows recommends a reboot to complete setup).[/yellow]")
+    elif not is_winfsp_installed():
+        print("[bold red]ERROR: WinFsp installer exited 0, but winfsp-x64.dll was not found.[/bold red]")
+        raise typer.Exit(1)
+
     print("[bold green][OK] WinFsp installed successfully.[/bold green]")
 
 
-def is_pid_running(pid: int) -> bool:
-    """Return True if a Windows process with the given PID is currently alive."""
+def is_winfsp_pid_running(pid: int) -> bool:
+    """
+    Return True ONLY if a process with the given PID is alive AND its image name is
+    ``hf-mount-winfsp.exe`` (prevents killing an unrelated process after PID reuse).
+    """
     if not isinstance(pid, int) or pid <= 0:
         return False
     try:
-        import ctypes
-        from ctypes import wintypes
-
-        kernel32 = ctypes.windll.kernel32
-        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-        STILL_ACTIVE = 259
-        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
-        if not handle:
-            return False
-        try:
-            exit_code = wintypes.DWORD(0)
-            if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
-                return exit_code.value == STILL_ACTIVE
-            return False
-        finally:
-            kernel32.CloseHandle(handle)
+        res = subprocess.run(
+            ["tasklist", "/FI", f"PID eq {pid}", "/FI", "IMAGENAME eq hf-mount-winfsp.exe", "/NH"],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=5,
+            creationflags=CREATE_NO_WINDOW,
+        )
+        out = res.stdout or ""
+        return "hf-mount-winfsp.exe" in out and re.search(rf"\b{pid}\b", out) is not None
     except Exception:
-        try:
-            res = subprocess.run(
-                ["tasklist", "/FI", f"PID eq {pid}"],
-                capture_output=True,
-                text=True,
-                errors="replace",
-                timeout=5,
-            )
-            return str(pid) in (res.stdout or "")
-        except Exception:
-            return False
+        return False
 
 
 def is_winfsp_process_running() -> bool:
@@ -217,7 +217,7 @@ def clear_winfsp_state(state_file: Path = WINFSP_STATE_FILE) -> None:
 def is_winfsp_mount_running(state_file: Path = WINFSP_STATE_FILE) -> bool:
     """Return True if an accli WinFsp mount daemon is currently running."""
     state = load_winfsp_state(state_file)
-    if state and is_pid_running(state.get("pid", -1)):
+    if state and is_winfsp_pid_running(state.get("pid", -1)):
         return True
     return is_winfsp_process_running()
 
@@ -248,6 +248,7 @@ def resolve_winfsp_start_mount_point(
     if mount_point is None:
         try:
             drive = windows_mount.find_available_windows_drive("W")
+            windows_mount._cleanup_loopback_nfs_drive_mapping(drive)
             print(f"[cyan]No mount point specified. Selected available drive letter: [bold white]{drive}[/bold white][/cyan]")
             return Path(drive)
         except Exception as e:
@@ -257,18 +258,27 @@ def resolve_winfsp_start_mount_point(
     mount_point_str = str(mount_point).strip()
     if re.match(r"^[a-zA-Z]:?[\\/]*$", mount_point_str):
         drive_letter = mount_point_str[0].upper()
-        if windows_mount.is_windows_drive_mapped(drive_letter):
+        if windows_mount._is_drive_in_use_for_start(drive_letter):
             print(f"[yellow]Warning: Drive '{drive_letter}:' is already in use.[/yellow]")
             try:
                 fallback = windows_mount.find_available_windows_drive("W")
+                windows_mount._cleanup_loopback_nfs_drive_mapping(fallback)
                 print(f"[cyan]Falling back to first available drive: [bold white]{fallback}[/bold white][/cyan]")
                 return Path(fallback)
             except Exception as e:
                 print(f"[bold red]ERROR: Drive is in use and no alternative could be found: {e}[/bold red]")
                 raise typer.Exit(1)
+        windows_mount._cleanup_loopback_nfs_drive_mapping(drive_letter)
         return Path(f"{drive_letter}:")
 
-    return mount_point.resolve()
+    resolved = mount_point.resolve()
+    if resolved.exists():
+        print(
+            f"[bold red]ERROR: WinFsp mount point '{resolved}' already exists.[/bold red]\n"
+            "[yellow]On Windows, provide a drive letter (e.g. 'W:') or a folder path that does not exist yet.[/yellow]"
+        )
+        raise typer.Exit(1)
+    return resolved
 
 
 def _print_log_tail(log_file: Path, lines: int = 20) -> None:
@@ -362,7 +372,7 @@ def start_windows_winfsp_mount(
             print(f"[bold red][ERROR] WinFsp mount exited early (exit code {proc.returncode}).[/bold red]")
             _print_log_tail(log_file)
             raise typer.Exit(1)
-        if os.path.exists(drive_root):
+        if _is_winfsp_stop_event_present(target_str) and os.path.exists(drive_root):
             ready = True
             break
         time.sleep(0.2)
@@ -404,6 +414,30 @@ def _winfsp_stop_event_name(mount_point: str) -> str:
     return f"Local\\hf_mount_winfsp_{tag}_stop"
 
 
+def _is_winfsp_stop_event_present(mount_point: str) -> bool:
+    """
+    Return True if `hf-mount-winfsp.exe` has created its Named Stop Event (which only happens
+    after `host.mount()` and `host.start()` have succeeded).
+    """
+    try:
+        import ctypes
+
+        kernel32 = ctypes.windll.kernel32
+        kernel32.OpenEventW.argtypes = [ctypes.c_uint32, ctypes.c_bool, ctypes.c_wchar_p]
+        kernel32.OpenEventW.restype = ctypes.c_void_p
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel32.CloseHandle.restype = ctypes.c_bool
+
+        synchronize = 0x00100000
+        h = kernel32.OpenEventW(synchronize, False, _winfsp_stop_event_name(mount_point))
+        if not h:
+            return False
+        kernel32.CloseHandle(h)
+        return True
+    except Exception:
+        return False
+
+
 def _signal_winfsp_stop_event(mount_point: str) -> bool:
     """Signal the WinFsp daemon's Named Stop Event so it flushes pending writes and unmounts cleanly."""
     try:
@@ -441,7 +475,7 @@ def stop_windows_winfsp_mount(
     """
     state = load_winfsp_state(state_file)
     pid = state.get("pid") if state else None
-    pid_alive = is_pid_running(pid) if isinstance(pid, int) else False
+    pid_alive = is_winfsp_pid_running(pid) if isinstance(pid, int) else False
     proc_alive = pid_alive or is_winfsp_process_running()
 
     if not proc_alive:
@@ -450,12 +484,14 @@ def stop_windows_winfsp_mount(
         return False
 
     active_mp = state.get("mount_point") if state else None
-    if mount_point is not None and active_mp:
+    if mount_point is not None:
         req = _normalize_drive_str(mount_point)
-        if req.upper() != str(active_mp).upper():
-            print(f"[bold red]ERROR: You requested to stop '{req}', but the active WinFsp mount is at '{active_mp}'.[/bold red]")
-            print(f"[yellow]To stop it, please run: accli mount stop {active_mp}[/yellow]")
-            raise typer.Exit(1)
+        if active_mp and req.upper() != str(active_mp).upper():
+            # Let the caller fall through to the NFS stop path for a different drive letter.
+            return False
+        if not active_mp and windows_mount.is_nfs_daemon_running():
+            # Without a state file, do not kill an unknown WinFsp process when stopping an NFS drive.
+            return False
 
     target_str = str(active_mp) if active_mp else (_normalize_drive_str(mount_point) if mount_point else "W:")
     drive_root = f"{target_str}\\" if re.match(r"^[a-zA-Z]:$", target_str) else target_str
@@ -466,25 +502,33 @@ def stop_windows_winfsp_mount(
     if _signal_winfsp_stop_event(target_str):
         graceful_deadline = time.monotonic() + stop_timeout_secs
         while time.monotonic() < graceful_deadline:
-            still_running = is_pid_running(pid) if (pid_alive and isinstance(pid, int)) else is_winfsp_process_running()
+            still_running = is_winfsp_pid_running(pid) if (pid_alive and isinstance(pid, int)) else is_winfsp_process_running()
             if not still_running and not os.path.exists(drive_root):
                 graceful_exited = True
                 break
             time.sleep(0.15)
 
-    # 2. Fall back to force termination only if the graceful stop did not complete in time.
+    # 2. Fall back to graceful taskkill, then force taskkill /F only as a last resort.
     if not graceful_exited:
-        if pid_alive and isinstance(pid, int):
+        target_args = ["/PID", str(pid)] if (pid_alive and isinstance(pid, int)) else ["/IM", "hf-mount-winfsp.exe"]
+        subprocess.run(
+            ["taskkill", *target_args],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            creationflags=CREATE_NO_WINDOW,
+        )
+        soft_deadline = time.monotonic() + min(2.0, stop_timeout_secs)
+        while time.monotonic() < soft_deadline:
+            still_running = is_winfsp_pid_running(pid) if (pid_alive and isinstance(pid, int)) else is_winfsp_process_running()
+            if not still_running and not os.path.exists(drive_root):
+                break
+            time.sleep(0.15)
+
+        still_running = is_winfsp_pid_running(pid) if (pid_alive and isinstance(pid, int)) else is_winfsp_process_running()
+        if still_running:
             subprocess.run(
-                ["taskkill", "/F", "/PID", str(pid)],
-                capture_output=True,
-                text=True,
-                errors="replace",
-                creationflags=CREATE_NO_WINDOW,
-            )
-        else:
-            subprocess.run(
-                ["taskkill", "/F", "/IM", "hf-mount-winfsp.exe"],
+                ["taskkill", "/F", *target_args],
                 capture_output=True,
                 text=True,
                 errors="replace",
@@ -509,7 +553,7 @@ def print_windows_winfsp_status(state_file: Path = WINFSP_STATE_FILE) -> bool:
     """Print active WinFsp mount status. Returns True if a WinFsp mount is running."""
     state = load_winfsp_state(state_file)
     pid = state.get("pid") if state else None
-    if state and isinstance(pid, int) and is_pid_running(pid):
+    if state and isinstance(pid, int) and is_winfsp_pid_running(pid):
         mp = state.get("mount_point", "W:")
         slug = state.get("project_slug", "unknown")
         print("[bold cyan]Active WinFsp mount on Windows:[/bold cyan]")

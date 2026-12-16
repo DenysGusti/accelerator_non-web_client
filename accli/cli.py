@@ -1375,11 +1375,7 @@ def mount_start(
     env["ACC_ENDPOINT"] = server_url
     env["ACC_CAS_ENDPOINT"] = f"{server_url.rstrip('/')}/api/xet-cas"
     env["ACC_TOKEN"] = token
-    cache_base = (
-        Path("C:/ProgramData/accli/cache")
-        if (sys_name == "Windows" and not use_fuse)
-        else Path.home() / ".accli" / "cache"
-    )
+    cache_base = xet_cache.cache_base_dir()
     server_xet_cache_dir = xet_cache.xet_cache_dir(server_url)
     server_xet_cache_dir.mkdir(parents=True, exist_ok=True)
     (cache_base / "hf-mount").mkdir(parents=True, exist_ok=True)

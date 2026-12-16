@@ -48,13 +48,31 @@ class TestWindowsWinFsp(unittest.TestCase):
             with contextlib.ExitStack() as stack:
                 stack.enter_context(mock.patch.object(windows_winfsp, "is_winfsp_mount_running", return_value=False))
                 stack.enter_context(mock.patch.object(windows_winfsp.windows_mount, "find_available_windows_drive", return_value="W:"))
+                cleanup_mock = stack.enter_context(
+                    mock.patch.object(windows_winfsp.windows_mount, "_cleanup_loopback_nfs_drive_mapping")
+                )
                 self.assertEqual(windows_winfsp.resolve_winfsp_start_mount_point(None, state_file=state_file), Path("W:"))
+                cleanup_mock.assert_called_once_with("W:")
 
             with contextlib.ExitStack() as stack:
                 stack.enter_context(mock.patch.object(windows_winfsp, "is_winfsp_mount_running", return_value=False))
-                stack.enter_context(mock.patch.object(windows_winfsp.windows_mount, "is_windows_drive_mapped", return_value=True))
+                stack.enter_context(mock.patch.object(windows_winfsp.windows_mount, "_is_drive_in_use_for_start", return_value=True))
                 stack.enter_context(mock.patch.object(windows_winfsp.windows_mount, "find_available_windows_drive", return_value="X:"))
+                cleanup_mock = stack.enter_context(
+                    mock.patch.object(windows_winfsp.windows_mount, "_cleanup_loopback_nfs_drive_mapping")
+                )
                 self.assertEqual(windows_winfsp.resolve_winfsp_start_mount_point(Path("W:"), state_file=state_file), Path("X:"))
+                cleanup_mock.assert_called_once_with("X:")
+
+    def test_resolve_start_mount_point_rejects_existing_folder(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            existing_dir = Path(tmp) / "already_exists"
+            existing_dir.mkdir()
+            state_file = Path(tmp) / "winfsp_mount.json"
+            with mock.patch.object(windows_winfsp, "is_winfsp_mount_running", return_value=False):
+                with self.assertRaises(typer.Exit) as ctx:
+                    windows_winfsp.resolve_winfsp_start_mount_point(existing_dir, state_file=state_file)
+        self.assertEqual(ctx.exception.exit_code, 1)
 
     def test_start_winfsp_mount_spawns_detached_and_writes_state(self):
         class FakeProc:
@@ -71,6 +89,7 @@ class TestWindowsWinFsp(unittest.TestCase):
 
             with contextlib.ExitStack() as stack:
                 popen_mock = stack.enter_context(mock.patch.object(windows_winfsp.subprocess, "Popen", return_value=FakeProc()))
+                stack.enter_context(mock.patch.object(windows_winfsp, "_is_winfsp_stop_event_present", return_value=True))
                 stack.enter_context(mock.patch.object(windows_winfsp.os.path, "exists", return_value=True))
 
                 windows_winfsp.start_windows_winfsp_mount(
@@ -146,7 +165,7 @@ class TestWindowsWinFsp(unittest.TestCase):
 
             pid_checks = iter([True, False])
             with contextlib.ExitStack() as stack:
-                stack.enter_context(mock.patch.object(windows_winfsp, "is_pid_running", side_effect=lambda _p: next(pid_checks)))
+                stack.enter_context(mock.patch.object(windows_winfsp, "is_winfsp_pid_running", side_effect=lambda _p: next(pid_checks)))
                 signal_mock = stack.enter_context(mock.patch.object(windows_winfsp, "_signal_winfsp_stop_event", return_value=True))
                 run_mock = stack.enter_context(mock.patch.object(windows_winfsp.subprocess, "run"))
                 stack.enter_context(mock.patch.object(windows_winfsp.os.path, "exists", return_value=False))
@@ -158,13 +177,13 @@ class TestWindowsWinFsp(unittest.TestCase):
             run_mock.assert_not_called()
             self.assertFalse(state_file.exists())
 
-    def test_stop_winfsp_mount_stops_active_pid_and_clears_state(self):
+    def test_stop_winfsp_mount_falls_back_to_soft_then_force_taskkill(self):
         with tempfile.TemporaryDirectory() as tmp:
             state_file = Path(tmp) / "winfsp_mount.json"
             state_file.write_text(json.dumps({"pid": 4321, "mount_point": "W:", "project_slug": "demo"}), encoding="utf-8")
 
             with contextlib.ExitStack() as stack:
-                stack.enter_context(mock.patch.object(windows_winfsp, "is_pid_running", return_value=True))
+                stack.enter_context(mock.patch.object(windows_winfsp, "is_winfsp_pid_running", return_value=True))
                 stack.enter_context(mock.patch.object(windows_winfsp, "_signal_winfsp_stop_event", return_value=False))
                 run_mock = stack.enter_context(
                     mock.patch.object(
@@ -174,13 +193,55 @@ class TestWindowsWinFsp(unittest.TestCase):
                     )
                 )
                 stack.enter_context(mock.patch.object(windows_winfsp.os.path, "exists", return_value=False))
+                stack.enter_context(mock.patch.object(windows_winfsp.time, "sleep"))
 
-                stopped = windows_winfsp.stop_windows_winfsp_mount(Path("W:"), state_file=state_file)
+                stopped = windows_winfsp.stop_windows_winfsp_mount(Path("W:"), state_file=state_file, stop_timeout_secs=0.05)
 
             self.assertTrue(stopped)
-            run_mock.assert_called_once()
-            self.assertEqual(run_mock.call_args.args[0], ["taskkill", "/F", "/PID", "4321"])
+            cmds = [c.args[0] for c in run_mock.call_args_list]
+            self.assertEqual(cmds, [["taskkill", "/PID", "4321"], ["taskkill", "/F", "/PID", "4321"]])
             self.assertFalse(state_file.exists())
+
+    def test_is_winfsp_pid_running_rejects_unrelated_process_image(self):
+        with mock.patch.object(
+            windows_winfsp.subprocess,
+            "run",
+            return_value=subprocess.CompletedProcess(args=[], returncode=0, stdout="INFO: No tasks are running.\n", stderr=""),
+        ):
+            self.assertFalse(windows_winfsp.is_winfsp_pid_running(4321))
+
+        with mock.patch.object(
+            windows_winfsp.subprocess,
+            "run",
+            return_value=subprocess.CompletedProcess(
+                args=[], returncode=0, stdout="hf-mount-winfsp.exe           4321 Console                    1     12,000 K\n", stderr=""
+            ),
+        ):
+            self.assertTrue(windows_winfsp.is_winfsp_pid_running(4321))
+
+    def test_ensure_winfsp_installed_accepts_reboot_exit_code_3010(self):
+        class FakeResp:
+            def raise_for_status(self):
+                pass
+
+            def iter_content(self, chunk_size=65536):
+                yield b"msi-bytes"
+
+        import hashlib
+        fake_sha = hashlib.sha256(b"msi-bytes").hexdigest().upper()
+        installed_checks = iter([False, True])
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(windows_winfsp, "WINFSP_MSI_SHA256", fake_sha))
+            stack.enter_context(mock.patch.object(windows_winfsp, "is_winfsp_installed", side_effect=lambda: next(installed_checks)))
+            stack.enter_context(mock.patch.object(windows_winfsp.requests, "get", return_value=FakeResp()))
+            stack.enter_context(
+                mock.patch.object(
+                    windows_winfsp.subprocess,
+                    "run",
+                    return_value=subprocess.CompletedProcess(args=[], returncode=3010, stdout="", stderr=""),
+                )
+            )
+            windows_winfsp.ensure_winfsp_installed(no_prompt=False)
 
     def test_ensure_winfsp_installed_rejects_corrupted_msi_sha256(self):
         class FakeResp:
@@ -201,15 +262,13 @@ class TestWindowsWinFsp(unittest.TestCase):
         self.assertEqual(ctx.exception.exit_code, 1)
         run_mock.assert_not_called()
 
-    def test_stop_winfsp_mount_rejects_wrong_drive_letter(self):
+    def test_stop_winfsp_mount_returns_false_for_different_drive_letter(self):
         with tempfile.TemporaryDirectory() as tmp:
             state_file = Path(tmp) / "winfsp_mount.json"
             state_file.write_text(json.dumps({"pid": 4321, "mount_point": "W:", "project_slug": "demo"}), encoding="utf-8")
 
-            with mock.patch.object(windows_winfsp, "is_pid_running", return_value=True):
-                with self.assertRaises(typer.Exit) as ctx:
-                    windows_winfsp.stop_windows_winfsp_mount(Path("X:"), state_file=state_file)
-            self.assertEqual(ctx.exception.exit_code, 1)
+            with mock.patch.object(windows_winfsp, "is_winfsp_pid_running", return_value=True):
+                self.assertFalse(windows_winfsp.stop_windows_winfsp_mount(Path("X:"), state_file=state_file))
 
     def test_xet_cache_detects_winfsp_process_on_windows(self):
         def fake_run(cmd, *args, **kwargs):
