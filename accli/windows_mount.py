@@ -25,7 +25,9 @@ _LEGACY_WINDOWS_NFS_LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "localhost.")
 _LOOPBACK_IPV4_RE = re.compile(
     r"^127\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)$"
 )
-_MRXNFS_DOS_TARGET_RE = re.compile(r"^\\Device\\MRxNfs\\;[^\\]+\\([^\\]+)\\!\\?$", re.IGNORECASE)
+_MRXNFS_DOS_TARGET_RE = re.compile(r"^\\Device\\MRxNfs\\;([^\\]+)\\([^\\]+)\\!\\?$", re.IGNORECASE)
+# Redirector DOS targets embed "<letter>:<16-hex logon session LUID>" (e.g. ";W:000000000009f07d").
+_DOS_TARGET_SESSION_PREFIX_RE = re.compile(r"^([a-zA-Z]):([0-9a-fA-F]{16})$")
 _MOUNTPOINTS2_SUBKEY_RE = re.compile(r"^##([^#]+)#!#?$", re.IGNORECASE)
 _MOUNT_EXE_SEPARATOR_RE = re.compile(r"^\s*-{10,}\s*$")
 _MOUNT_EXE_DRIVE_ROW_RE = re.compile(r"^\s*([a-zA-Z]):(?:\s|$)")
@@ -190,8 +192,87 @@ def _extract_loopback_mrxnfs_host(target: str) -> Optional[str]:
     m = _MRXNFS_DOS_TARGET_RE.match(target.strip())
     if not m:
         return None
-    host = m.group(1).strip().lower()
+    host = m.group(2).strip().lower()
     return host if _is_loopback_nfs_host(host) else None
+
+
+def _get_current_logon_session_id() -> Optional[str]:
+    """
+    Return the current process token's logon session LUID (TokenStatistics.AuthenticationId) as
+    16 lowercase hex digits, in the format Windows redirectors embed in DOS device targets.
+    Returns None if it cannot be determined.
+    """
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _LUID(ctypes.Structure):
+            _fields_ = [("LowPart", wintypes.DWORD), ("HighPart", wintypes.LONG)]
+
+        class _TOKEN_STATISTICS(ctypes.Structure):
+            _fields_ = [
+                ("TokenId", _LUID),
+                ("AuthenticationId", _LUID),
+                ("ExpirationTime", ctypes.c_longlong),
+                ("TokenType", ctypes.c_int),
+                ("ImpersonationLevel", ctypes.c_int),
+                ("DynamicCharged", wintypes.DWORD),
+                ("DynamicAvailable", wintypes.DWORD),
+                ("GroupCount", wintypes.DWORD),
+                ("PrivilegeCount", wintypes.DWORD),
+                ("ModifiedId", _LUID),
+            ]
+
+        TOKEN_QUERY = 0x0008
+        TOKEN_STATISTICS_CLASS = 10
+        # Private DLL instances so argtypes do not leak into ctypes.windll shared by other callers.
+        advapi32 = ctypes.WinDLL("advapi32")
+        kernel32 = ctypes.WinDLL("kernel32")
+        kernel32.GetCurrentProcess.argtypes = []
+        kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        advapi32.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
+        advapi32.OpenProcessToken.restype = wintypes.BOOL
+        advapi32.GetTokenInformation.argtypes = [
+            wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)
+        ]
+        advapi32.GetTokenInformation.restype = wintypes.BOOL
+        token = wintypes.HANDLE()
+        if not advapi32.OpenProcessToken(kernel32.GetCurrentProcess(), TOKEN_QUERY, ctypes.byref(token)):
+            return None
+        try:
+            stats = _TOKEN_STATISTICS()
+            returned = wintypes.DWORD()
+            if not advapi32.GetTokenInformation(
+                token, TOKEN_STATISTICS_CLASS, ctypes.byref(stats), ctypes.sizeof(stats), ctypes.byref(returned)
+            ):
+                return None
+        finally:
+            kernel32.CloseHandle(token)
+        luid = stats.AuthenticationId
+        return f"{luid.HighPart & 0xFFFFFFFF:08x}{luid.LowPart & 0xFFFFFFFF:08x}"
+    except Exception:
+        return None
+
+
+def _is_dos_target_owned_by_current_session(drive: str, target: str) -> bool:
+    """
+    Return False if a redirector DOS target was created for another drive letter or another logon
+    session (e.g. mirrored into the elevated token by EnableLinkedConnections, where NfsClnt in this
+    session does not list the mount). Such targets are not ours to reclaim. Unknown formats or an
+    undeterminable session LUID return True so the NfsClnt check still decides.
+    """
+    m = _MRXNFS_DOS_TARGET_RE.match(target.strip())
+    if not m:
+        return False
+    prefix = _DOS_TARGET_SESSION_PREFIX_RE.match(m.group(1).strip())
+    if not prefix:
+        return True
+    letter = _normalize_windows_drive_letter(drive)
+    if letter is not None and prefix.group(1).upper() != letter:
+        return False
+    current = _get_current_logon_session_id()
+    return current is None or prefix.group(2).lower() == current
 
 
 def _query_dos_device_targets(drive: str) -> list[str]:
@@ -216,9 +297,9 @@ def _query_dos_device_targets(drive: str) -> list[str]:
 
 
 def _get_loopback_mrxnfs_dos_target(drive: str) -> Optional[str]:
-    """Return the first accli loopback MRxNfs DOS device target for drive, or None."""
+    """Return the first accli loopback MRxNfs DOS device target owned by this logon session, or None."""
     for target in _query_dos_device_targets(drive):
-        if _extract_loopback_mrxnfs_host(target) is not None:
+        if _extract_loopback_mrxnfs_host(target) is not None and _is_dos_target_owned_by_current_session(drive, target):
             return target
     return None
 
@@ -230,9 +311,13 @@ def _get_active_nfsclnt_drive_letters() -> Optional[Set[str]]:
     Returns a set of uppercase drive letters only when the table header/separator is positively
     recognized; otherwise returns None (unknown) so live mounts are never misclassified as orphaned.
     """
-    result = _run_cmd_with_hard_timeout(["C:\\Windows\\System32\\mount.exe"], timeout=5, capture_output=True)
+    mount_exe = "C:\\Windows\\System32\\mount.exe"
+    result = _run_cmd_with_hard_timeout([mount_exe], timeout=5, capture_output=True)
     if result is None:
-        cleanup_stuck_windows_mount_processes()
+        # Only a launched-but-wedged mount.exe needs killing; if Client for NFS is not installed
+        # (mount.exe missing), do not taskkill unrelated net.exe/mount.exe processes.
+        if os.path.isfile(mount_exe):
+            cleanup_stuck_windows_mount_processes()
         return None
     if result.returncode != 0:
         return None
@@ -481,6 +566,15 @@ def stop_nfs_watcher(mount_point: str) -> None:
 # ---------------------------------------------------------------- Process, RDP & daemon helpers
 
 
+def _decode_console_output(data: bytes) -> str:
+    """Decode console tool output using the Windows OEM code page (fallback: locale, then UTF-8)."""
+    encoding = "oem" if os.name == "nt" else (locale.getpreferredencoding(False) or "utf-8")
+    try:
+        return data.decode(encoding, errors="replace")
+    except LookupError:
+        return data.decode("utf-8", errors="replace")
+
+
 def _run_cmd_with_hard_timeout(
     cmd: list[str],
     timeout: float,
@@ -489,100 +583,68 @@ def _run_cmd_with_hard_timeout(
     """
     Run a Windows unmount/network command with a hard wall-clock timeout that never blocks in
     ``Popen.communicate()`` or ``Popen.__exit__()`` if the child is stuck in unkillable kernel
-    ``NfsRdr`` I/O. When ``capture_output=True``, stdout/stderr are redirected to temporary files
-    (no pipes) so errors and command output are preserved without risking pipe-drain deadlocks.
+    ``NfsRdr`` I/O. When ``capture_output=True``, stdout/stderr are redirected to anonymous
+    delete-on-close temporary files (no pipes), so output is preserved without pipe-drain deadlocks
+    and the files are removed by the OS once the (possibly still wedged) child releases its handles.
     Returns ``CompletedProcess`` on completion, or ``None`` on timeout/error.
     """
     out_file = None
     err_file = None
-    out_path = None
-    err_path = None
+
+    def _close_files() -> None:
+        for f in (out_file, err_file):
+            if f is not None:
+                try:
+                    f.close()
+                except Exception:
+                    pass
+
     try:
         if capture_output:
-            out_file = tempfile.NamedTemporaryFile(mode="wb+", delete=False)
-            err_file = tempfile.NamedTemporaryFile(mode="wb+", delete=False)
-            out_path = out_file.name
-            err_path = err_file.name
-            stdout_target = out_file
-            stderr_target = err_file
-        else:
-            stdout_target = subprocess.DEVNULL
-            stderr_target = subprocess.DEVNULL
-
+            out_file = tempfile.TemporaryFile()
+            err_file = tempfile.TemporaryFile()
         proc = subprocess.Popen(
             cmd,
             stdin=subprocess.DEVNULL,
-            stdout=stdout_target,
-            stderr=stderr_target,
+            stdout=out_file if capture_output else subprocess.DEVNULL,
+            stderr=err_file if capture_output else subprocess.DEVNULL,
             creationflags=CREATE_NO_WINDOW,
         )
     except Exception:
-        for f, p in ((out_file, out_path), (err_file, err_path)):
-            if f is not None:
-                try:
-                    f.close()
-                except Exception:
-                    pass
-            if p is not None:
-                try:
-                    os.unlink(p)
-                except Exception:
-                    pass
+        _close_files()
         return None
 
     try:
-        rc = proc.wait(timeout=timeout)
-    except subprocess.TimeoutExpired:
         try:
-            proc.kill()
-        except Exception:
-            pass
-        for f, p in ((out_file, out_path), (err_file, err_path)):
-            if f is not None:
-                try:
-                    f.close()
-                except Exception:
-                    pass
-            if p is not None:
-                try:
-                    os.unlink(p)
-                except Exception:
-                    pass
-        return None
+            rc = proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            return None
+        except BaseException:
+            # e.g. KeyboardInterrupt: do not leave the child running behind us.
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            raise
 
-    stdout_text = ""
-    stderr_text = ""
-    if capture_output:
-        encoding = "oem" if os.name == "nt" else (locale.getpreferredencoding(False) or "utf-8")
-        try:
-            out_file.seek(0)
-            stdout_text = out_file.read().decode(encoding, errors="replace")
-        except LookupError:
-            out_file.seek(0)
-            stdout_text = out_file.read().decode("utf-8", errors="replace")
-        except Exception:
-            pass
-        try:
-            err_file.seek(0)
-            stderr_text = err_file.read().decode(encoding, errors="replace")
-        except LookupError:
-            err_file.seek(0)
-            stderr_text = err_file.read().decode("utf-8", errors="replace")
-        except Exception:
-            pass
-        for f, p in ((out_file, out_path), (err_file, err_path)):
-            if f is not None:
-                try:
-                    f.close()
-                except Exception:
-                    pass
-            if p is not None:
-                try:
-                    os.unlink(p)
-                except Exception:
-                    pass
+        def _read(f) -> str:
+            if f is None:
+                return ""
+            try:
+                f.seek(0)
+                return _decode_console_output(f.read())
+            except Exception:
+                return ""
 
-    return subprocess.CompletedProcess(args=cmd, returncode=rc, stdout=stdout_text, stderr=stderr_text)
+        stdout_text = _read(out_file)
+        stderr_text = _read(err_file)
+        return subprocess.CompletedProcess(args=cmd, returncode=rc, stdout=stdout_text, stderr=stderr_text)
+    finally:
+        _close_files()
 
 
 def cleanup_stuck_windows_mount_processes() -> None:

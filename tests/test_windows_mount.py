@@ -1,7 +1,10 @@
 import contextlib
+import os
+import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import types
 import unittest
 from pathlib import Path
@@ -1229,7 +1232,19 @@ class TestHfMountV15Integration(unittest.TestCase):
         pm_mock.assert_called_once_with(derived, windows_mount.NFS_PORTMAPPER_PORT, 30.0)
 
 
+_REAL_GET_CURRENT_LOGON_SESSION_ID = windows_mount._get_current_logon_session_id
+
+
 class TestOrphanedLoopbackNfsDosDeviceCleanup(unittest.TestCase):
+    CURRENT_LUID = "000000000009f07d"
+
+    def setUp(self):
+        # Pin the logon session LUID embedded in the fixture DOS targets so tests do not depend on
+        # the real token of the machine running them.
+        patcher = mock.patch.object(windows_mount, "_get_current_logon_session_id", return_value=self.CURRENT_LUID)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def _make_fake_mountpoints_winreg(self, subkeys_with_values):
         """
         subkeys_with_values: dict mapping subkey name under MountPoints2 -> dict of value_name: value
@@ -1685,6 +1700,108 @@ class TestOrphanedLoopbackNfsDosDeviceCleanup(unittest.TestCase):
             windows_mount.NFS_MOUNT_CMD_TIMEOUT_SECS,
             windows_mount.NFS_MOUNT_SOFT_TIMEOUT_SECS * (windows_mount.NFS_MOUNT_RETRIES + 1),
         )
+
+    def test_dos_target_from_other_logon_session_or_letter_is_not_reclaimed(self):
+        # EnableLinkedConnections mirrors a live mapping from the filtered token into the elevated
+        # token (and vice versa); NfsClnt in this session does not list it, so it must not be removed.
+        other_session = r"\Device\MRxNfs\;W:00000000000a1b2c\127.0.0.1\!"
+        other_letter = r"\Device\MRxNfs\;X:000000000009f07d\127.0.0.1\!"
+        own = r"\Device\MRxNfs\;W:000000000009f07d\127.0.0.1\!"
+        unknown_prefix = r"\Device\MRxNfs\;W:legacy\127.0.0.1\!"
+
+        self.assertFalse(windows_mount._is_dos_target_owned_by_current_session("W:", other_session))
+        self.assertFalse(windows_mount._is_dos_target_owned_by_current_session("W:", other_letter))
+        self.assertTrue(windows_mount._is_dos_target_owned_by_current_session("W:", own))
+        self.assertTrue(windows_mount._is_dos_target_owned_by_current_session("W:", own.upper()))
+        self.assertTrue(windows_mount._is_dos_target_owned_by_current_session("W:", unknown_prefix))
+
+        with mock.patch.object(windows_mount, "_get_current_logon_session_id", return_value=None):
+            self.assertTrue(windows_mount._is_dos_target_owned_by_current_session("W:", other_session))
+
+        mount_output_empty = "Local    Remote\n--------------------\n"
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(windows_mount, "_query_dos_device_targets", return_value=[other_session]))
+            run_mock = stack.enter_context(
+                mock.patch.object(
+                    windows_mount,
+                    "_run_cmd_with_hard_timeout",
+                    return_value=subprocess.CompletedProcess(args=[], returncode=0, stdout=mount_output_empty, stderr=""),
+                )
+            )
+            remove_mock = stack.enter_context(mock.patch.object(windows_mount, "_remove_dos_device_target", return_value=True))
+
+            self.assertFalse(windows_mount._cleanup_orphaned_loopback_nfs_dos_device("W:"))
+
+        remove_mock.assert_not_called()
+        run_mock.assert_not_called()
+
+    def test_get_current_logon_session_id_format(self):
+        # setUp patches the helper; call the real implementation captured at import time.
+        luid = _REAL_GET_CURRENT_LOGON_SESSION_ID()
+        if sys.platform != "win32":
+            self.assertIsNone(luid)
+        else:
+            self.assertRegex(luid, r"^[0-9a-f]{16}$")
+
+    def test_active_nfsclnt_query_does_not_taskkill_when_mount_exe_missing(self):
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(windows_mount, "_run_cmd_with_hard_timeout", return_value=None))
+            stack.enter_context(mock.patch.object(windows_mount.os.path, "isfile", return_value=False))
+            cleanup_mock = stack.enter_context(mock.patch.object(windows_mount, "cleanup_stuck_windows_mount_processes"))
+
+            self.assertIsNone(windows_mount._get_active_nfsclnt_drive_letters())
+
+        cleanup_mock.assert_not_called()
+
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(windows_mount, "_run_cmd_with_hard_timeout", return_value=None))
+            stack.enter_context(mock.patch.object(windows_mount.os.path, "isfile", return_value=True))
+            cleanup_mock = stack.enter_context(mock.patch.object(windows_mount, "cleanup_stuck_windows_mount_processes"))
+
+            self.assertIsNone(windows_mount._get_active_nfsclnt_drive_letters())
+
+        cleanup_mock.assert_called_once()
+
+    @unittest.skipUnless(sys.platform == "win32", "delete-on-close temp files are Windows semantics")
+    def test_run_cmd_with_hard_timeout_does_not_leak_temp_files_while_child_is_wedged(self):
+        # A child stuck in kernel NfsRdr I/O keeps its inherited stdout/stderr handles open after
+        # kill(); os.unlink() would fail with WinError 32 and leak files in %TEMP%.
+        temp_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, temp_dir, True)
+        with mock.patch.object(windows_mount.tempfile, "tempdir", temp_dir):
+            res = windows_mount._run_cmd_with_hard_timeout(
+                [sys.executable, "-c", "import time; time.sleep(3)"],
+                timeout=0.5,
+                capture_output=True,
+            )
+            self.assertIsNone(res)
+            # Wait for the killed child to actually exit and release its handles.
+            deadline = time.monotonic() + 10
+            while os.listdir(temp_dir) and time.monotonic() < deadline:
+                time.sleep(0.1)
+            self.assertEqual(os.listdir(temp_dir), [])
+
+    def test_run_cmd_with_hard_timeout_kills_child_on_keyboard_interrupt(self):
+        events = []
+
+        class FakeProc:
+            def wait(self, timeout=None):
+                raise KeyboardInterrupt
+
+            def kill(self):
+                events.append("kill")
+
+        with mock.patch.object(windows_mount.subprocess, "Popen", return_value=FakeProc()):
+            with self.assertRaises(KeyboardInterrupt):
+                windows_mount._run_cmd_with_hard_timeout(["net", "use"], timeout=5, capture_output=True)
+
+        self.assertEqual(events, ["kill"])
+
+    def test_run_cmd_with_hard_timeout_returns_none_and_closes_files_when_launch_fails(self):
+        with mock.patch.object(windows_mount.subprocess, "Popen", side_effect=FileNotFoundError("mount.exe")):
+            self.assertIsNone(
+                windows_mount._run_cmd_with_hard_timeout(["C:\\missing\\mount.exe"], timeout=5, capture_output=True)
+            )
 
 
 if __name__ == "__main__":
