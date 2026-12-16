@@ -450,7 +450,7 @@ def start_windows_winfsp_mount(
 
 def _winfsp_stop_event_name(mount_point: str) -> str:
     """Compute the Named Event name matching `hf-mount`'s `stop_event_name_for_mount`."""
-    trimmed = mount_point.strip().rstrip("\\/")
+    trimmed = mount_point.strip().replace("/", "\\").rstrip("\\")
     if re.match(r"^[a-zA-Z]:$", trimmed):
         tag = trimmed[0].upper()
     else:
