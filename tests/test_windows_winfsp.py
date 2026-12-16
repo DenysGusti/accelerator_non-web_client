@@ -270,6 +270,49 @@ class TestWindowsWinFsp(unittest.TestCase):
             with mock.patch.object(windows_winfsp, "is_winfsp_pid_running", return_value=True):
                 self.assertFalse(windows_winfsp.stop_windows_winfsp_mount(Path("X:"), state_file=state_file))
 
+    def test_stop_without_state_file_and_no_arg_yields_to_running_nfs_daemon(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            missing_state = Path(tmp) / "missing.json"
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch.object(windows_winfsp, "is_winfsp_process_running", return_value=True))
+                stack.enter_context(mock.patch.object(windows_winfsp.windows_mount, "is_nfs_daemon_running", return_value=True))
+                run_mock = stack.enter_context(mock.patch.object(windows_winfsp.subprocess, "run"))
+                self.assertFalse(windows_winfsp.stop_windows_winfsp_mount(None, state_file=missing_state))
+            run_mock.assert_not_called()
+
+    def test_stop_folder_mount_resolves_relative_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_file = Path(tmp) / "winfsp_mount.json"
+            abs_mnt = (Path(tmp) / "mnt").resolve()
+            state_file.write_text(
+                json.dumps({"pid": 4321, "mount_point": str(abs_mnt), "project_slug": "demo"}),
+                encoding="utf-8",
+            )
+            pid_checks = iter([True, False])
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch.object(windows_winfsp, "is_winfsp_pid_running", side_effect=lambda _p: next(pid_checks)))
+                signal_mock = stack.enter_context(mock.patch.object(windows_winfsp, "_signal_winfsp_stop_event", return_value=True))
+                stack.enter_context(mock.patch.object(windows_winfsp.os.path, "exists", return_value=False))
+                # Pass a non-normalized relative-style path pointing to abs_mnt
+                rel_like = Path(tmp) / "." / "mnt"
+                stopped = windows_winfsp.stop_windows_winfsp_mount(rel_like, state_file=state_file)
+            self.assertTrue(stopped)
+            signal_mock.assert_called_once_with(str(abs_mnt))
+
+    def test_winfsp_process_check_filters_by_current_user(self):
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.dict(windows_winfsp.os.environ, {"USERNAME": "alice"}))
+            run_mock = stack.enter_context(
+                mock.patch.object(
+                    windows_winfsp.subprocess,
+                    "run",
+                    return_value=subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr=""),
+                )
+            )
+            windows_winfsp.is_winfsp_process_running()
+            cmd = run_mock.call_args.args[0]
+            self.assertIn("USERNAME eq alice", cmd)
+
     def test_xet_cache_detects_winfsp_process_on_windows(self):
         def fake_run(cmd, *args, **kwargs):
             if "hf-mount-winfsp.exe" in cmd[-1]:

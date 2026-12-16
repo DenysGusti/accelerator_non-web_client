@@ -6,6 +6,8 @@ import hashlib
 import json
 import os
 import re
+import secrets
+import shutil
 import subprocess
 import tempfile
 import time
@@ -84,53 +86,60 @@ def ensure_winfsp_installed(no_prompt: Optional[bool] = None) -> None:
         raise typer.Exit(3)
 
     print("[cyan]WinFsp is not installed. Downloading signed WinFsp installer (one-time setup)...[/cyan]")
-    msi_path = Path(tempfile.gettempdir()) / "winfsp-setup.msi"
+    tmp_dir = Path(tempfile.mkdtemp(prefix="accli-winfsp-"))
+    msi_path = tmp_dir / f"winfsp-{secrets.token_hex(8)}.msi"
     try:
-        resp = requests.get(WINFSP_MSI_URL, stream=True, timeout=60)
-        resp.raise_for_status()
-        digest = hashlib.sha256()
-        with open(msi_path, "wb") as f:
-            for chunk in resp.iter_content(chunk_size=65536):
-                if chunk:
-                    digest.update(chunk)
-                    f.write(chunk)
-        actual_sha256 = digest.hexdigest().upper()
-        if actual_sha256 != WINFSP_MSI_SHA256:
-            msi_path.unlink(missing_ok=True)
-            print(
-                f"[bold red]ERROR: WinFsp installer SHA256 mismatch "
-                f"(expected {WINFSP_MSI_SHA256}, got {actual_sha256}).[/bold red]"
-            )
-            raise typer.Exit(1)
-    except typer.Exit:
-        raise
-    except Exception as e:
-        print(f"[bold red]ERROR: Failed to download WinFsp installer: {e}[/bold red]")
-        raise typer.Exit(1)
-
-    print("[yellow]Approve the Windows administrator prompt to install WinFsp (one-time)...[/yellow]")
-    escaped_msi = str(msi_path).replace("'", "''")
-    ps_cmd = (
-        f"$p = Start-Process msiexec.exe -Verb RunAs -Wait -PassThru "
-        f"-ArgumentList '/i \"{escaped_msi}\" /qn ADDLOCAL=Core /norestart'; "
-        f"exit $p.ExitCode"
-    )
-    try:
-        res = subprocess.run(
-            ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", ps_cmd],
-            capture_output=True,
-            text=True,
-            errors="replace",
-            timeout=180,
-        )
-    except Exception as e:
-        print(f"[bold red]ERROR: WinFsp installation failed: {e}[/bold red]")
-        raise typer.Exit(1)
-    finally:
         try:
-            msi_path.unlink(missing_ok=True)
-        except Exception:
-            pass
+            resp = requests.get(WINFSP_MSI_URL, stream=True, timeout=60)
+            resp.raise_for_status()
+            digest = hashlib.sha256()
+            with open(msi_path, "wb") as f:
+                for chunk in resp.iter_content(chunk_size=65536):
+                    if chunk:
+                        digest.update(chunk)
+                        f.write(chunk)
+            actual_sha256 = digest.hexdigest().upper()
+            if actual_sha256 != WINFSP_MSI_SHA256:
+                print(
+                    f"[bold red]ERROR: WinFsp installer SHA256 mismatch "
+                    f"(expected {WINFSP_MSI_SHA256}, got {actual_sha256}).[/bold red]"
+                )
+                raise typer.Exit(1)
+        except typer.Exit:
+            raise
+        except Exception as e:
+            print(f"[bold red]ERROR: Failed to download WinFsp installer: {e}[/bold red]")
+            raise typer.Exit(1)
+
+        # Re-verify the on-disk file right before elevation to narrow TOCTOU.
+        verify_digest = hashlib.sha256()
+        with open(msi_path, "rb") as f:
+            for chunk in iter(lambda: f.read(65536), b""):
+                verify_digest.update(chunk)
+        if verify_digest.hexdigest().upper() != WINFSP_MSI_SHA256:
+            print("[bold red]ERROR: WinFsp installer failed pre-elevation integrity check.[/bold red]")
+            raise typer.Exit(1)
+
+        print("[yellow]Approve the Windows administrator prompt to install WinFsp (one-time)...[/yellow]")
+        escaped_msi = str(msi_path).replace("'", "''")
+        ps_cmd = (
+            f"$p = Start-Process msiexec.exe -Verb RunAs -Wait -PassThru "
+            f"-ArgumentList '/i \"{escaped_msi}\" /qn ADDLOCAL=Core /norestart'; "
+            f"exit $p.ExitCode"
+        )
+        try:
+            # No hard timeout: user may take time to read/approve the UAC prompt.
+            res = subprocess.run(
+                ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", ps_cmd],
+                capture_output=True,
+                text=True,
+                errors="replace",
+            )
+        except Exception as e:
+            print(f"[bold red]ERROR: WinFsp installation failed: {e}[/bold red]")
+            raise typer.Exit(1)
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 
     reboot_codes = (3010, 1641)
     if res.returncode not in (0, *reboot_codes):
@@ -154,16 +163,31 @@ def ensure_winfsp_installed(no_prompt: Optional[bool] = None) -> None:
     print("[bold green][OK] WinFsp installed successfully.[/bold green]")
 
 
+def _current_user_filter_args() -> list[str]:
+    """Return tasklist `/FI USERNAME eq ...` args scoped to the current user on shared PCs."""
+    username = os.environ.get("USERNAME", "").strip()
+    if not username:
+        return []
+    return ["/FI", f"USERNAME eq {username}"]
+
+
 def is_winfsp_pid_running(pid: int) -> bool:
     """
-    Return True ONLY if a process with the given PID is alive AND its image name is
-    ``hf-mount-winfsp.exe`` (prevents killing an unrelated process after PID reuse).
+    Return True ONLY if a process with the given PID is alive, owned by the current user,
+    AND its image name is ``hf-mount-winfsp.exe`` (prevents killing unrelated or other users' processes).
     """
     if not isinstance(pid, int) or pid <= 0:
         return False
     try:
+        cmd = [
+            "tasklist",
+            "/FI", f"PID eq {pid}",
+            "/FI", "IMAGENAME eq hf-mount-winfsp.exe",
+            *_current_user_filter_args(),
+            "/NH",
+        ]
         res = subprocess.run(
-            ["tasklist", "/FI", f"PID eq {pid}", "/FI", "IMAGENAME eq hf-mount-winfsp.exe", "/NH"],
+            cmd,
             capture_output=True,
             text=True,
             errors="replace",
@@ -177,14 +201,21 @@ def is_winfsp_pid_running(pid: int) -> bool:
 
 
 def is_winfsp_process_running() -> bool:
-    """Return True if any hf-mount-winfsp.exe process is running."""
+    """Return True if any hf-mount-winfsp.exe process owned by the current user is running."""
     try:
+        cmd = [
+            "tasklist",
+            "/FI", "IMAGENAME eq hf-mount-winfsp.exe",
+            *_current_user_filter_args(),
+            "/NH",
+        ]
         res = subprocess.run(
-            ["tasklist", "/FI", "IMAGENAME eq hf-mount-winfsp.exe"],
+            cmd,
             capture_output=True,
             text=True,
             errors="replace",
             timeout=5,
+            creationflags=CREATE_NO_WINDOW,
         )
         return "hf-mount-winfsp.exe" in (res.stdout or "")
     except Exception:
@@ -228,7 +259,7 @@ def _normalize_drive_str(mount_point: Path) -> str:
         return f"{s.upper()}:"
     if re.match(r"^[a-zA-Z]:$", s):
         return s.upper()
-    return s
+    return str(mount_point.resolve()).rstrip("\\/")
 
 
 def resolve_winfsp_start_mount_point(
@@ -484,13 +515,14 @@ def stop_windows_winfsp_mount(
         return False
 
     active_mp = state.get("mount_point") if state else None
-    if mount_point is not None:
+    if not active_mp and windows_mount.is_nfs_daemon_running():
+        # Without a state file, do not kill an unknown WinFsp process when an NFS daemon is active
+        # (whether or not a mount point was passed).
+        return False
+    if mount_point is not None and active_mp:
         req = _normalize_drive_str(mount_point)
-        if active_mp and req.upper() != str(active_mp).upper():
+        if req.upper() != str(active_mp).upper():
             # Let the caller fall through to the NFS stop path for a different drive letter.
-            return False
-        if not active_mp and windows_mount.is_nfs_daemon_running():
-            # Without a state file, do not kill an unknown WinFsp process when stopping an NFS drive.
             return False
 
     target_str = str(active_mp) if active_mp else (_normalize_drive_str(mount_point) if mount_point else "W:")
