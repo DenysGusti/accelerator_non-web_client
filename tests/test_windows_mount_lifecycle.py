@@ -55,7 +55,7 @@ class FakeWindowsTestCase(unittest.TestCase):
     # ------------------------------------------------------------------ helpers
 
     def start(self, drive: str = "W:", project: str = "demo") -> Path:
-        mount_point = windows_mount.resolve_windows_start_mount_point(Path(drive) if drive else None, project, config_dir=self.config_dir)
+        mount_point = windows_mount.resolve_windows_start_mount_point(Path(drive) if drive else None, config_dir=self.config_dir)
         hf_mount_bin = self.tmp / "hf-mount-nfs.exe"
         hf_mount_bin.write_bytes(b"bin")
         windows_mount.start_windows_mount(
@@ -303,7 +303,7 @@ class TestElevatedAndUacStart(FakeWindowsTestCase):
 
     def test_uac_command_escapes_paths_and_passes_cache_env(self):
         windows_mount.lifecycle._start_windows_mount_via_uac(
-            project_slug="demo",
+            options=windows_mount.MountOptions("demo"),
             mount_point_abs=Path("W:"),
             hf_mount_bin=Path("C:/Users/o'reilly/.accli/bin/hf-mount-nfs.exe"),
             args=["C:/Users/o'reilly/.accli/bin/hf-mount-nfs.exe", "bucket", "demo", "W:"],

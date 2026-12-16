@@ -45,6 +45,8 @@ class Drive:
 class Daemon:
     pid: int
     elevated: bool = True
+    host: Optional[str] = None
+    """The loopback address it serves; None: any (tests that do not care)."""
 
 
 class FakeProcess:
@@ -112,9 +114,9 @@ class FakeWindows:
 
     # ------------------------------------------------------------------ scenario helpers
 
-    def start_daemon(self, elevated: bool = True) -> Daemon:
+    def start_daemon(self, elevated: bool = True, host: Optional[str] = None) -> Daemon:
         self._next_pid += 1
-        self.daemon = Daemon(pid=self._next_pid, elevated=elevated)
+        self.daemon = Daemon(pid=self._next_pid, elevated=elevated, host=host)
         return self.daemon
 
     def stop_daemon(self) -> None:
@@ -369,7 +371,7 @@ class FakeWindows:
     # ------------------------------------------------------------------ network & privilege
 
     def tcp_port_open(self, host: str, port: int, timeout: float = 0.5) -> bool:
-        return self.daemon is not None and not self.portmapper_down
+        return self.daemon is not None and not self.portmapper_down and self.daemon.host in (None, host)
 
     def is_admin(self) -> bool:
         return self.admin
@@ -398,6 +400,7 @@ class FakeWindows:
         self._event(("broadcast", letter, arrival))
 
     def signal_event(self, name: str) -> bool:
+        self._event(("signal_event", name))
         return False
 
     def user_state_dir(self) -> Path:

@@ -2,14 +2,16 @@
 
 import json
 import unittest
+from dataclasses import replace
 from pathlib import Path
+from unittest import mock
 
 import typer
 
 from accli import windows_mount
 from accli.windows_mount import cleanup, ledger
 from accli.windows_mount.constants import MOUNT_EXE, MOUNT_TASK, UMOUNT_TASK
-from accli.windows_mount.ledger import MountRecord
+from accli.windows_mount.ledger import MountOptions, MountRecord
 from accli.windows_mount.parsing import loopback_host_for
 from accli.windows_mount.state import DriveInspector, DriveState
 
@@ -126,40 +128,81 @@ class TestPartialFailures(FakeWindowsTestCase):
 
 
 class TestStartIsIdempotent(FakeWindowsTestCase):
-    def start_again(self, drive, project):
+    DEMO = MountOptions("demo", "https://acc.example")
+
+    def start_again(self, options=DEMO, drive=None):
+        """What `accli mount start` does when a mount runs: the no-op check, else the refusal."""
+        mount_point = Path(drive) if drive else None
         with self.assertRaises(typer.Exit) as ctx:
-            windows_mount.resolve_windows_start_mount_point(Path(drive) if drive else None, project, config_dir=self.config_dir)
+            windows_mount.exit_if_already_mounted(options, mount_point)
+            windows_mount.resolve_windows_start_mount_point(mount_point, config_dir=self.config_dir)
         return ctx.exception.exit_code
 
-    def test_same_mount_again_succeeds_without_touching_it_and_anything_else_is_refused(self):
+    def test_only_the_same_request_is_a_no_op(self):
         cases = [
-            ("same project, no letter", None, "demo", 0),
-            ("same project, same letter", "w", "demo", 0),
-            ("same project, other letter", "X:", "demo", 1),
-            ("other project", None, "other", 1),
+            ("same request", self.DEMO, None, 0),
+            ("same request, letter spelled out", self.DEMO, "w", 0),
+            ("other letter", self.DEMO, "X:", 1),
+            ("read-only requested", replace(self.DEMO, read_only=True), None, 1),
+            ("overlay requested", replace(self.DEMO, overlay=True), None, 1),
+            ("other server", replace(self.DEMO, server_url="https://other.example"), None, 1),
+            ("other project", replace(self.DEMO, project_slug="other"), None, 1),
         ]
-        for name, drive, project, exit_code in cases:
+        for name, options, drive, exit_code in cases:
             with self.subTest(name):
                 self.setUp()
                 self.start(project="demo")
-                commands, daemon = len(self.win.commands), self.win.daemon
-                self.assertEqual(self.start_again(drive, project), exit_code)
-                self.assertEqual(len(self.win.commands), commands, "nothing is run")
+                mounts, daemon = len(self.win.ran(MOUNT_EXE)), self.win.daemon
+                self.assertEqual(self.start_again(options, drive), exit_code)
+                self.assertEqual(len(self.win.ran(MOUNT_EXE)), mounts, "nothing is mounted again")
                 self.assertIs(self.win.daemon, daemon)
                 self.assertIn("W", self.win.drives)
 
-    def test_mount_from_an_older_version_counts_as_the_same_mount(self):
-        # Older versions wrote only ProgramData's config, no per-user record.
-        self.win.start_daemon()
-        self.win.add_nfs_drive("W", W_HOST)
-        (self.config_dir / "mount_config.json").write_text(json.dumps({"mount_point": "W:", "project_slug": "demo"}), encoding="utf-8")
-        self.assertEqual(self.start_again(None, "demo"), 0)
-        self.assertIn("already mounted at W:", self.output.getvalue())
-
-    def test_daemon_without_its_drive_is_refused_not_reported_as_mounted(self):
+    def test_no_op_keeps_exactly_one_watcher(self):
         self.start(project="demo")
-        del self.win.drives["W"]
-        self.assertEqual(self.start_again(None, "demo"), 1)
+        spawned = len([e for e in self.win.events if e[0] == "spawn_detached"])
+        self.assertEqual(self.start_again(), 0)
+        self.assertEqual(len([e for e in self.win.events if e[0] == "spawn_detached"]), spawned + 1)
+        self.assertIn(("signal_event", "Local\\accli_watcher_W_stop"), self.win.events, "the old one is told to stop")
+
+    def test_a_mount_that_cannot_be_proven_working_is_refused(self):
+        def table_unknown(win):
+            win.nfs_table_unknown = True
+
+        def daemon_serves_another_letter(win):
+            win.start_daemon(host=loopback_host_for("X:"))
+
+        def drive_gone(win):
+            del win.drives["W"]
+
+        def record_lost(win):  # e.g. mounted by an older version: only ProgramData's config remains
+            ledger.clear(win)
+
+        for arrange in (table_unknown, daemon_serves_another_letter, drive_gone, record_lost):
+            with self.subTest(arrange.__name__):
+                self.setUp()
+                self.start(project="demo")
+                arrange(self.win)
+                self.assertEqual(self.start_again(), 1)
+
+    def test_cli_answers_before_any_network_step(self):
+        from typer.testing import CliRunner
+
+        from accli import cli
+
+        def already_mounted(options, mount_point):
+            raise typer.Exit(0)
+
+        with mock.patch("platform.system", return_value="Windows"), \
+                mock.patch.object(cli, "check_for_updates", return_value=(False, None)), \
+                mock.patch.object(cli, "get_token", return_value="token"), \
+                mock.patch.object(cli, "get_server_url", return_value="https://acc.example"), \
+                mock.patch.object(cli.windows_mount, "exit_if_already_mounted", side_effect=already_mounted) as check, \
+                mock.patch.object(cli, "validate_project_slug", side_effect=AssertionError("network")) as validate:
+            result = CliRunner().invoke(cli.app, ["mount", "start", "demo"])
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertEqual(check.call_args.args[0], self.DEMO)
+        validate.assert_not_called()
 
 
 class TestUpgradeFromOlderVersions(FakeWindowsTestCase):

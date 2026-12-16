@@ -23,8 +23,10 @@ from .constants import (
     NFS_PORTMAPPER_WAIT_SECS,
     PROGRAM_DATA_DIR,
 )
+from .ledger import MountOptions
 from .lifecycle import (
     ensure_nfs_daemon_stable,
+    exit_if_already_mounted,
     find_available_windows_drive,
     is_nfs_daemon_running,
     is_windows_drive_mapped,
@@ -61,7 +63,9 @@ __all__ = [
     "PROGRAM_DATA_DIR",
     "WindowsSystem",
     "enable_windows_nfs_features",
+    "MountOptions",
     "ensure_nfs_daemon_stable",
+    "exit_if_already_mounted",
     "extract_helper_scripts_from_setup",
     "find_available_windows_drive",
     "get_system",

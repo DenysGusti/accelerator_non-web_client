@@ -12,8 +12,8 @@ from __future__ import annotations
 import json
 import re
 from pathlib import Path
-from dataclasses import dataclass
-from typing import Dict, List, NoReturn, Optional, Sequence, Tuple
+from dataclasses import asdict, dataclass
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import typer
 from rich import print
@@ -37,7 +37,7 @@ from .constants import (
     UNC_DELETE_TIMEOUT_SECS,
     UMOUNT_TIMEOUT_SECS,
 )
-from .ledger import MountRecord
+from .ledger import MountOptions, MountRecord
 from .parsing import LEGACY_LOOPBACK_HOSTS, drive_spec, loopback_host_for, normalize_drive_letter, unc_share
 from .setup import load_windows_mount_config, print_log_tail, print_windows_mount_logs, stage_windows_mount_binaries
 from .state import DriveInspector, DriveState
@@ -268,36 +268,53 @@ def active_mount(system: WindowsSystem, config_dir: Path = PROGRAM_DATA_DIR) -> 
     return None
 
 
-def _exit_for_running_daemon(system: WindowsSystem, config_dir: Path, project_slug: Optional[str], requested: Optional[str]) -> NoReturn:
-    """One daemon serves one mount: starting that same mount again succeeds without touching it,
-    anything else is refused."""
-    active = active_mount(system, config_dir)
+def exit_if_already_mounted(options: MountOptions, mount_point: Optional[Path]) -> None:
+    """
+    ``accli mount start`` for the mount that is running is a no-op: exit 0, before any network or
+    download step could fail it. Only this user's record counts, with equal options, and only while
+    the NFS client tracks the drive and the daemon answers on that drive's own address. Anything
+    less returns, and the start goes on to refuse a second daemon.
+    """
+    system = get_system()
+    record = ledger.load(system)
+    requested = _parse_drive_arg(mount_point) if mount_point is not None else None
     if (
-        active is not None
-        and active.letter is not None
-        and active.project == project_slug
-        and requested in (None, active.letter)
-        and DriveInspector(system).state(active.letter) is DriveState.LIVE
+        record is None
+        or record.options != options
+        or requested not in (None, normalize_drive_letter(record.drive))
+        or not is_nfs_daemon_running()
+        or not _drive_answers(system, record)
     ):
-        print(f"[bold green][OK] Project '{project_slug}' is already mounted at [white]{active.letter}:[/white].[/bold green]")
-        raise typer.Exit(0)
-    where = f" for project '{active.project}' at '{active.letter}:'" if active is not None and active.letter else ""
-    print(f"[bold red]ERROR: A mount daemon is already running{where}.[/bold red]")
-    print("[yellow]Please run 'accli mount stop' to unmount before starting a new mount.[/yellow]")
-    raise typer.Exit(1)
+        return
+    # The watcher may have died with an earlier logon session; keep exactly one running.
+    stop_nfs_watcher(record.drive)
+    start_nfs_watcher(record.drive, interval=30)
+    print(f"[bold green][OK] Project '{options.project_slug}' is already mounted at [white]{record.drive}[/white].[/bold green]")
+    raise typer.Exit(0)
 
 
-def resolve_windows_start_mount_point(
-    mount_point: Optional[Path],
-    project_slug: Optional[str] = None,
-    config_dir: Path = PROGRAM_DATA_DIR,
-) -> Path:
-    """Pick the drive letter for a new mount, after reclaiming letters left by earlier mounts.
-    Starting the mount that is already running is a no-op (exit 0); any other second mount is refused."""
+def _drive_answers(system: WindowsSystem, record: MountRecord) -> bool:
+    inspector = DriveInspector(system)
+    letter = normalize_drive_letter(record.drive)
+    tracked = inspector.nfs_client_mounts  # None (unknown) is not proof
+    return (
+        tracked is not None
+        and letter in tracked
+        and inspector.state(letter) is DriveState.LIVE
+        and system.tcp_port_open(record.host, NFS_PORTMAPPER_PORT)
+    )
+
+
+def resolve_windows_start_mount_point(mount_point: Optional[Path], config_dir: Path = PROGRAM_DATA_DIR) -> Path:
+    """Refuse a second daemon, reclaim letters left by earlier mounts, and pick the drive letter."""
     system = get_system()
     requested = _parse_drive_arg(mount_point) if mount_point is not None else None
     if is_nfs_daemon_running():
-        _exit_for_running_daemon(system, config_dir, project_slug, requested)
+        active = active_mount(system, config_dir)
+        where = f" for project '{active.project}' at '{active.letter}:'" if active is not None and active.letter else ""
+        print(f"[bold red]ERROR: A mount daemon is already running{where}.[/bold red]")
+        print("[yellow]Please run 'accli mount stop' to unmount before starting a new mount.[/yellow]")
+        raise typer.Exit(1)
 
     # No daemon runs, so any accli loopback symlink the NFS client does not track is a leftover of
     # sleep or a crash; removing it keeps the letter from drifting (W: -> X: -> Y:).
@@ -329,12 +346,10 @@ def _parse_drive_arg(mount_point: Path) -> str:
     return text[0].upper()
 
 
-def _finish_start(mount_point_abs: Path, project_slug: str, launch: str, daemon_pid: Optional[int] = None) -> None:
+def _finish_start(mount_point_abs: Path, options: MountOptions, launch: str, daemon_pid: Optional[int] = None) -> None:
     drive = drive_spec(mount_point_abs)
-    ledger.save(
-        get_system(),
-        MountRecord(drive=drive, host=loopback_host_for(drive), project_slug=project_slug, launch=launch, daemon_pid=daemon_pid),
-    )
+    record = MountRecord(drive=drive, host=loopback_host_for(drive), launch=launch, daemon_pid=daemon_pid, **asdict(options))
+    ledger.save(get_system(), record)
     start_nfs_watcher(drive, interval=30)
     print(f"[bold green][OK] NFS mount successfully mapped at [white]{drive}[/white]![/bold green]")
     print("[cyan]Use 'umount' or 'accli mount stop' to unmount the drive.[/cyan]")
@@ -342,12 +357,8 @@ def _finish_start(mount_point_abs: Path, project_slug: str, launch: str, daemon_
 
 def _start_windows_mount_via_task(
     *,
-    project_slug: str,
+    options: MountOptions,
     mount_point_abs: Path,
-    mode: str,
-    overlay: bool,
-    read_only: bool,
-    server_url: str,
     token: str,
     db_path: str,
     server_xet_cache_dir: Path,
@@ -363,15 +374,15 @@ def _start_windows_mount_via_task(
         target_bin = stage_windows_mount_binaries(hf_mount_bin, config_dir=config_dir)
         config = {
             "token": token,
-            "server_url": server_url,
-            "mode": mode,
-            "project_slug": project_slug,
+            "server_url": options.server_url,
+            "mode": options.mode,
+            "project_slug": options.project_slug,
             "mount_point": str(mount_point_abs),
             "hf_mount_bin": str(target_bin),
             "db_path": db_path,
             "xet_cache_dir": str(server_xet_cache_dir),
-            "overlay": overlay,
-            "read_only": read_only,
+            "overlay": options.overlay,
+            "read_only": options.read_only,
             "skip_auto_mount": True,  # the daemon only serves; the letter is mapped in the user session
         }
         (config_dir / "mount_config.json").write_text(json.dumps(config, indent=2), encoding="utf-8")
@@ -392,9 +403,9 @@ def _start_windows_mount_via_task(
         system.run_task(UMOUNT_TASK)  # do not leave a slow-starting daemon behind
         raise typer.Exit(1)
 
-    success, err_msg = map_windows_network_drive(mount_point_abs, 5, label=project_slug)
+    success, err_msg = map_windows_network_drive(mount_point_abs, 5, label=options.project_slug)
     if success:
-        _finish_start(mount_point_abs, project_slug, launch="task")
+        _finish_start(mount_point_abs, options, launch="task")
         return True
 
     print(f"[bold red][ERROR] NFS daemon started, but failed to map drive {mount_point_abs} in user session.[/bold red]")
@@ -406,7 +417,7 @@ def _start_windows_mount_via_task(
     raise typer.Exit(1)
 
 
-def _start_windows_mount_as_admin(*, project_slug: str, mount_point_abs: Path, args: Sequence[str], env: Dict[str, str]) -> None:
+def _start_windows_mount_as_admin(*, options: MountOptions, mount_point_abs: Path, args: Sequence[str], env: Dict[str, str]) -> None:
     """
     Already elevated: spawn hf-mount-nfs.exe directly and map the drive with mtype=soft ourselves
     (hf-mount's own mapping is mtype=hard, which can freeze Explorer on a stalled RPC).
@@ -415,7 +426,7 @@ def _start_windows_mount_as_admin(*, project_slug: str, mount_point_abs: Path, a
     host = loopback_host_for(mount_point_abs)
     drive_root = drive_spec(mount_point_abs) + "\\"
     system.configure_nfs_drive_cache(normalize_drive_letter(mount_point_abs))
-    explorer.label_drive(system, drive_root, label=project_slug, host=host, notify=False)
+    explorer.label_drive(system, drive_root, label=options.project_slug, host=host, notify=False)
 
     log_path = system.user_state_dir() / "mount.log"
     process = system.spawn_daemon(args, {**env, "HF_MOUNT_SKIP_AUTO_MOUNT": "1"}, log_path)
@@ -435,9 +446,9 @@ def _start_windows_mount_as_admin(*, project_slug: str, mount_point_abs: Path, a
         process.terminate()
         _fail(f"Timed out waiting for NFS daemon to bind to {host}:{NFS_PORTMAPPER_PORT}.")
 
-    success, err_msg = map_windows_network_drive(mount_point_abs, 5, label=project_slug, use_scheduled_task=False)
+    success, err_msg = map_windows_network_drive(mount_point_abs, 5, label=options.project_slug, use_scheduled_task=False)
     if success:
-        _finish_start(mount_point_abs, project_slug, launch="admin", daemon_pid=process.pid)
+        _finish_start(mount_point_abs, options, launch="admin", daemon_pid=process.pid)
         return
 
     process.terminate()
@@ -457,7 +468,7 @@ def _uac_daemon_command(hf_mount_bin: Path, args: Sequence[str], env: Dict[str, 
 
 def _start_windows_mount_via_uac(
     *,
-    project_slug: str,
+    options: MountOptions,
     mount_point_abs: Path,
     hf_mount_bin: Path,
     args: Sequence[str],
@@ -484,9 +495,9 @@ def _start_windows_mount_via_uac(
         print_windows_mount_logs(config_dir=config_dir)
         raise typer.Exit(1)
 
-    success, err_msg = map_windows_network_drive(mount_point_abs, 5, label=project_slug, use_scheduled_task=False)
+    success, err_msg = map_windows_network_drive(mount_point_abs, 5, label=options.project_slug, use_scheduled_task=False)
     if success:
-        _finish_start(mount_point_abs, project_slug, launch="uac")
+        _finish_start(mount_point_abs, options, launch="uac")
         return
 
     print(f"[bold red][ERROR] NFS daemon spawned elevated, but failed to map drive {mount_point_abs} in user session.[/bold red]")
@@ -529,17 +540,14 @@ def start_windows_mount(
     if read_only:
         args.append("--read-only")
 
+    options = MountOptions(project_slug, server_url, mode, read_only, overlay)
     print(f"[bold cyan]Starting Windows NFS mount for project '[white]{project_slug}[/white]' at '[white]{mount_point_abs}[/white]' in background...[/bold cyan]")
     system = get_system()
     admin = system.is_admin()
     if not admin and system.task_exists(MOUNT_TASK):
         if _start_windows_mount_via_task(
-            project_slug=project_slug,
+            options=options,
             mount_point_abs=mount_point_abs,
-            mode=mode,
-            overlay=overlay,
-            read_only=read_only,
-            server_url=server_url,
             token=token,
             db_path=db_path,
             server_xet_cache_dir=server_xet_cache_dir,
@@ -549,10 +557,10 @@ def start_windows_mount(
             return
     try:
         if admin:
-            _start_windows_mount_as_admin(project_slug=project_slug, mount_point_abs=mount_point_abs, args=args, env=env)
+            _start_windows_mount_as_admin(options=options, mount_point_abs=mount_point_abs, args=args, env=env)
         else:
             _start_windows_mount_via_uac(
-                project_slug=project_slug,
+                options=options,
                 mount_point_abs=mount_point_abs,
                 hf_mount_bin=hf_mount_bin,
                 args=args,

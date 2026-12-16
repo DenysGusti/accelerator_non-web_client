@@ -1317,6 +1317,12 @@ def mount_start(
         print("[bold red]ERROR: Mode must be either 'bucket' or 'repo'.[/bold red]")
         raise typer.Exit(1)
 
+    if sys_name == "Windows":
+        # Starting the running mount again succeeds before any step that needs the network.
+        windows_mount.exit_if_already_mounted(
+            windows_mount.MountOptions(project_slug, server_url, mode, read_only, overlay), mount_point
+        )
+
     # Validate project slug against backend before doing any heavy work
     print(f"[cyan]Validating project '{project_slug}'...[/cyan]")
     validate_project_slug(server_url, project_slug)
@@ -1335,7 +1341,7 @@ def mount_start(
 
     # Standardize mount_point and handle defaults / auto-selection
     if sys_name == "Windows":
-        mount_point_abs = windows_mount.resolve_windows_start_mount_point(mount_point, project_slug)
+        mount_point_abs = windows_mount.resolve_windows_start_mount_point(mount_point)
     else:
         if mount_point is None:
             mnt_dir = Path.home() / "accelerator" / "mnt" / project_slug

@@ -21,6 +21,16 @@ LEDGER_FILENAME = "windows_mount.json"
 
 
 @dataclass(frozen=True)
+class MountOptions:
+    """What the user asked to mount; starting with equal options again is the same mount."""
+    project_slug: str
+    server_url: str = ""
+    mode: str = "bucket"
+    read_only: bool = False
+    overlay: bool = False
+
+
+@dataclass(frozen=True)
 class MountRecord:
     drive: str
     """``"W:"``"""
@@ -32,6 +42,15 @@ class MountRecord:
     daemon_pid: Optional[int] = None
     """Known only when accli spawned the daemon itself (elevated session)."""
     started_at: float = field(default_factory=time.time)
+    server_url: str = ""
+    """Empty in records of v2.3.5 pre-releases: never equal to a real request."""
+    mode: str = "bucket"
+    read_only: bool = False
+    overlay: bool = False
+
+    @property
+    def options(self) -> MountOptions:
+        return MountOptions(self.project_slug, self.server_url, self.mode, self.read_only, self.overlay)
 
 
 def _path(system: WindowsSystem) -> Path:
