@@ -32,4 +32,6 @@ NET_USE_TIMEOUT_SECS = 10
 UMOUNT_TIMEOUT_SECS = 10
 UNC_DELETE_TIMEOUT_SECS = 5
 QUICK_COMMAND_TIMEOUT_SECS = 5
+# schtasks took up to 8 s under full CPU load (12 cores busy); a timeout there means "no task" and a UAC prompt.
+SCHTASKS_TIMEOUT_SECS = 30
 POWERSHELL_TIMEOUT_SECS = 15

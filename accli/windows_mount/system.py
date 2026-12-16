@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Iterator, Mapping, Sequence
 
 from . import parsing
-from .constants import MOUNT_EXE, POWERSHELL_TIMEOUT_SECS, QUICK_COMMAND_TIMEOUT_SECS
+from .constants import MOUNT_EXE, POWERSHELL_TIMEOUT_SECS, QUICK_COMMAND_TIMEOUT_SECS, SCHTASKS_TIMEOUT_SECS
 from .parsing import PersistentMapping
 
 CommandResult = subprocess.CompletedProcess
@@ -533,15 +533,15 @@ class WindowsSystem:
             advapi32.CloseServiceHandle(scm)
 
     def task_exists(self, name: str) -> bool:
-        result = self.run(["schtasks", "/query", "/tn", name], timeout=QUICK_COMMAND_TIMEOUT_SECS)
+        result = self.run(["schtasks", "/query", "/tn", name], timeout=SCHTASKS_TIMEOUT_SECS)
         return result is not None and result.returncode == 0
 
     def run_task(self, name: str) -> bool:
-        result = self.run(["schtasks", "/run", "/tn", name], timeout=QUICK_COMMAND_TIMEOUT_SECS)
+        result = self.run(["schtasks", "/run", "/tn", name], timeout=SCHTASKS_TIMEOUT_SECS)
         return result is not None and result.returncode == 0
 
     def end_task(self, name: str) -> None:
-        self.run(["schtasks", "/end", "/tn", name], timeout=QUICK_COMMAND_TIMEOUT_SECS)
+        self.run(["schtasks", "/end", "/tn", name], timeout=SCHTASKS_TIMEOUT_SECS)
 
     def wait_task_idle(self, name: str, timeout: float, require_running_service: str | None = None) -> bool:
         """
