@@ -86,8 +86,8 @@ class TestClassify(unittest.TestCase):
         accli_entry = PersistentMapping("\\\\127.0.0.1\\!", "NFS Network")
         smb_entry = PersistentMapping("\\\\srv\\share", "Microsoft Windows Network")
 
-        def obs(present=False, target=None, persistent=None, mirrored=False):
-            return DriveObservation(letter="W", present=present, loopback_target=target, persistent=persistent, mirrored=mirrored)
+        def obs(present=False, target=None, persistent=None):
+            return DriveObservation(letter="W", present=present, loopback_target=target, persistent=persistent)
 
         for observation, nfs_mounts, expected in [
             (obs(), None, DriveState.FREE),
@@ -98,7 +98,6 @@ class TestClassify(unittest.TestCase):
             (obs(present=True, target=loopback), {"X"}, DriveState.ORPHANED),
             (obs(present=True, target=loopback), None, DriveState.LIVE),  # table unknown: never guess
             (obs(present=True, persistent=accli_entry), set(), DriveState.LIVE),
-            (obs(present=True, mirrored=True), set(), DriveState.LIVE),  # other session's link: accli's
         ]:
             self.assertIs(classify(observation, nfs_mounts), expected, (observation, nfs_mounts))
         self.assertEqual({s for s in DriveState if s.is_available}, {DriveState.FREE, DriveState.STALE})

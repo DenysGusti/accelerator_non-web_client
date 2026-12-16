@@ -622,8 +622,8 @@ def _revive_daemon_for_unmount(system: WindowsSystem, drive: str, default_host: 
         return
     obs = observe_drive(system, drive)
     host = obs.host or default_host
-    if system.run_task(MOUNT_TASK):
-        wait_for_nfs_portmapper(host, NFS_PORTMAPPER_PORT, 5.0)
+    system.run_task(MOUNT_TASK)
+    wait_for_nfs_portmapper(host, NFS_PORTMAPPER_PORT, 5.0)
 
 
 def _terminate_daemon(system: WindowsSystem, mount_point_abs: Path, drive: str, admin: bool, record: MountRecord | None) -> None:
@@ -650,7 +650,7 @@ def _terminate_daemon(system: WindowsSystem, mount_point_abs: Path, drive: str, 
             f"Where-Object {{ $_.CommandLine -like {ps_quote('*' + str(mount_point_abs) + '*')} }} | "
             "ForEach-Object { Stop-Process -Id $_.ProcessId -Force }"
         )
-    elif is_nfs_daemon_running():  # no prompt when there is nothing to end
+    else:
         print("[yellow]Notice: Task Scheduler gateway is not active. Requesting UAC elevation to terminate daemon...[/yellow]")
         system.run_waiting_for_person(powershell_command(
             "Start-Process powershell.exe -ArgumentList '-NoProfile -ExecutionPolicy Bypass -Command "

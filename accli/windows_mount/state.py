@@ -22,8 +22,7 @@ class DriveState(enum.Enum):
     """Nothing uses the letter."""
 
     LIVE = "live"
-    """An accli loopback NFS drive the Windows NFS client still tracks (or might: unknown), including
-    one mirrored from the other logon session of this user (``EnableLinkedConnections``)."""
+    """An accli loopback NFS drive the Windows NFS client still tracks (or might: unknown)."""
 
     ORPHANED = "orphaned"
     """A loopback NFS symlink in this session that the NFS client no longer tracks (left by sleep,
@@ -50,8 +49,6 @@ class DriveObservation:
     loopback_target: MrxNfsTarget | None
     """This session's accli loopback MRxNfs DOS target for the letter, if any."""
     persistent: PersistentMapping | None
-    mirrored: bool = False
-    """An accli loopback target of the other logon session: accli's, but not this session's to remove."""
 
     @property
     def persistent_is_accli(self) -> bool:
@@ -80,7 +77,7 @@ def classify(obs: DriveObservation, nfs_client_mounts: set[str] | None) -> Drive
         if nfs_client_mounts is not None and obs.letter not in nfs_client_mounts:
             return DriveState.ORPHANED
         return DriveState.LIVE
-    if obs.persistent_is_accli or obs.mirrored:
+    if obs.persistent_is_accli:
         return DriveState.LIVE
     return DriveState.FOREIGN
 
@@ -123,17 +120,18 @@ class DriveInspector:
         letter = normalize_drive_letter(drive)
         if letter is None:
             raise ValueError(f"not a drive letter: {drive!r}")
-        loopback = []
+        target = None
         if self.present(letter):
-            parsed = (parse_mrxnfs_target(raw) for raw in self._system.dos_device_targets(letter))
-            loopback = [t for t in parsed if t is not None and t.is_accli_loopback]
-        own = next((t for t in loopback if t.belongs_to(letter, self.session_id)), None)
+            for raw in self._system.dos_device_targets(letter):
+                parsed = parse_mrxnfs_target(raw)
+                if parsed is not None and parsed.is_accli_loopback and parsed.belongs_to(letter, self.session_id):
+                    target = parsed
+                    break
         return DriveObservation(
             letter=letter,
             present=self.present(letter),
-            loopback_target=own,
+            loopback_target=target,
             persistent=self._system.persistent_mapping(letter),
-            mirrored=own is None and bool(loopback),
         )
 
     def state(self, drive: str) -> DriveState:

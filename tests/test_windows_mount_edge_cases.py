@@ -15,7 +15,7 @@ from accli.windows_mount.ledger import MountOptions, MountRecord
 from accli.windows_mount.parsing import loopback_host_for
 from accli.windows_mount.state import DriveInspector, DriveState, drive_state
 
-from fake_windows import OTHER_SESSION, Drive, nfs_target
+from fake_windows import Drive, nfs_target
 from test_windows_mount_lifecycle import W_HOST, FakeWindowsTestCase
 
 SMB_H = "\\Device\\LanmanRedirector\\;H:000000000009f07d\\hdrive\\home$\\u141\\user"
@@ -47,14 +47,6 @@ class TestStopNeverTouchesWhatIsNotOurs(FakeWindowsTestCase):
             self.stop()
         self.assertIn("W", self.win.drives)
         self.assertEqual(self.win.ran("net", "use"), [])
-
-    def test_a_mount_made_in_the_other_session_can_be_stopped(self):
-        # Mounted from an elevated prompt, stopped from a normal one: linked connections mirror W:.
-        self.win.start_daemon()
-        self.win.add_nfs_drive("W", W_HOST, session=OTHER_SESSION)
-        self.stop("W:")
-        self.assertIsNone(self.win.daemon)
-        self.assertNotIn("not an Accelerator mount", self.output.getvalue())
 
     def test_refusal_points_at_the_active_mount(self):
         self.start()
@@ -283,23 +275,6 @@ class TestWatcher(FakeWindowsTestCase):
         windows_mount.stop_nfs_watcher("W:")
         self.assertFalse(self.pid_file().exists())
         self.assertEqual(self.win.terminated_pids, [])
-
-
-class TestNoNeedlessWaitsOrPrompts(FakeWindowsTestCase):
-    def setUp(self):
-        super().setUp()
-        self.win.tasks.clear()  # elevated / UAC setup: no scheduled tasks
-
-    def test_reviving_without_the_task_does_not_wait_for_the_portmapper(self):
-        self.win.add_nfs_drive("W", W_HOST)
-        start = self.win.clock
-        self.stop("W:")
-        self.assertLess(self.win.clock - start, 5.0)
-
-    def test_stop_with_no_daemon_shows_no_uac_prompt(self):
-        self.win.add_stale_persistent("W", W_HOST)
-        self.stop("W:")
-        self.assertEqual(self.win.waited_for_person, [])
 
 
 class TestStatusEdges(FakeWindowsTestCase):
