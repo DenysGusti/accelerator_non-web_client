@@ -365,6 +365,7 @@ class TestWatcher(FakeWindowsTestCase):
         # A normal session can neither open nor stop an elevated watcher, which also cannot
         # refresh the user's Explorer: each elevation level runs and stops its own.
         self.win.live_events.add("Local\\accli_watcher_W_admin_stop")
+        self.win.elevated_events.add("Local\\accli_watcher_W_admin_stop")
         admin_pid_file = self.win.user_state_dir() / "nfs_watcher_admin.pid"
         admin_pid_file.parent.mkdir(parents=True, exist_ok=True)
         admin_pid_file.write_text("555", encoding="utf-8")
@@ -377,6 +378,35 @@ class TestWatcher(FakeWindowsTestCase):
         self.assertNotIn(("signal_event", "Local\\accli_watcher_W_admin_stop"), self.win.events)
         self.assertEqual((admin_pid_file.read_text(encoding="utf-8"), self.win.terminated_pids), ("555", []))
         self.assertIn("administrator console", self.output.getvalue(), "the leftover is reported")
+
+    def test_an_elevated_stop_also_ends_the_users_watcher(self):
+        # Access is one-way: an elevated session can open and end the normal watcher.
+        windows_mount.start_nfs_watcher("W:", interval=30)
+        self.win.live_events.add("Local\\accli_watcher_W_stop")
+        pid = int(self.pid_file().read_text(encoding="utf-8"))
+        self.win.processes[pid] = "pythonw.exe"
+        self.win.admin = True
+        windows_mount.stop_nfs_watcher("W:")
+        self.assertNotIn("Local\\accli_watcher_W_stop", self.win.live_events, "signalled")
+        self.assertIn(pid, self.win.terminated_pids)
+        self.assertFalse(self.pid_file().exists())
+        self.assertNotIn("administrator console", self.output.getvalue())
+
+    def test_an_elevated_start_keeps_the_users_watcher_instead_of_adding_one(self):
+        self.win.live_events.add("Local\\accli_watcher_W_stop")
+        self.win.admin = True
+        windows_mount.start_nfs_watcher("W:", interval=30)
+        self.assertNotIn("spawn_detached", [e[0] for e in self.win.events])
+
+    def test_an_older_versions_elevated_watcher_is_reported_not_silently_kept(self):
+        # Before the split, an elevated watcher used the normal names; a normal session cannot open them.
+        self.win.live_events.add("Local\\accli_watcher_W_stop")
+        self.win.elevated_events.add("Local\\accli_watcher_W_stop")
+        windows_mount.stop_nfs_watcher("W:")
+        self.assertEqual(" ".join(self.output.getvalue().split()).count("still runs"), 1, "reported once")
+        self.win.admin = True
+        windows_mount.stop_nfs_watcher("W:")
+        self.assertNotIn("Local\\accli_watcher_W_stop", self.win.live_events, "an elevated stop ends it")
 
     def test_an_elevated_session_uses_the_elevated_names(self):
         self.win.admin = True

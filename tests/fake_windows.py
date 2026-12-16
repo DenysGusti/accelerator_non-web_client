@@ -110,6 +110,8 @@ class FakeWindows:
         self.terminated_pids: list[int] = []
         self.live_events: set[str] = set()
         """Named events that exist in the session, e.g. a running watcher's stop event."""
+        self.elevated_events: set[str] = set()
+        """Of those, the ones an elevated process created: a normal session cannot open them."""
         self.timeline: list[tuple] = []
         """Commands (``("cmd", argv)``) and events in the order they happened."""
         self._next_pid = 4000
@@ -406,7 +408,10 @@ class FakeWindows:
 
     def signal_event(self, name: str) -> bool:
         self._event(("signal_event", name))
-        return False
+        if name not in self.live_events or (name in self.elevated_events and not self.admin):
+            return False
+        self.live_events.discard(name)  # the watcher exits
+        return True
 
     def user_state_dir(self) -> Path:
         return self.state_dir
