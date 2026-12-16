@@ -12,7 +12,8 @@ from __future__ import annotations
 import json
 import re
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from dataclasses import dataclass
+from typing import Dict, List, NoReturn, Optional, Sequence, Tuple
 
 import typer
 from rich import print
@@ -249,23 +250,54 @@ def find_available_windows_drive(preferred: str) -> Optional[str]:
     return next((f"{letter}:" for letter in dict.fromkeys(order) if inspector.state(letter).is_available), None)
 
 
-def _active_daemon_description(config_dir: Path) -> str:
-    record = ledger.load(get_system())
+@dataclass(frozen=True)
+class ActiveMount:
+    letter: Optional[str]
+    """None when an older version mounted at a folder."""
+    project: Optional[str]
+
+
+def active_mount(system: WindowsSystem, config_dir: Path = PROGRAM_DATA_DIR) -> Optional[ActiveMount]:
+    """This user's mount (ledger), else the task's config, which is all older versions wrote."""
+    record = ledger.load(system)
     if record is not None:
-        return f" for project '{record.project_slug}' at '{record.drive}'"
+        return ActiveMount(normalize_drive_letter(record.drive), record.project_slug)
     cfg = load_windows_mount_config(config_dir)
     if cfg:
-        return f" for project '{cfg.get('project_slug')}' at '{cfg.get('mount_point')}'"
-    return ""
+        return ActiveMount(normalize_drive_letter(cfg.get("mount_point") or ""), cfg.get("project_slug"))
+    return None
 
 
-def resolve_windows_start_mount_point(mount_point: Optional[Path], config_dir: Path = PROGRAM_DATA_DIR) -> Path:
-    """Refuse a second daemon, reclaim letters left by earlier mounts, and pick the drive letter."""
+def _exit_for_running_daemon(system: WindowsSystem, config_dir: Path, project_slug: Optional[str], requested: Optional[str]) -> NoReturn:
+    """One daemon serves one mount: starting that same mount again succeeds without touching it,
+    anything else is refused."""
+    active = active_mount(system, config_dir)
+    if (
+        active is not None
+        and active.letter is not None
+        and active.project == project_slug
+        and requested in (None, active.letter)
+        and DriveInspector(system).state(active.letter) is DriveState.LIVE
+    ):
+        print(f"[bold green][OK] Project '{project_slug}' is already mounted at [white]{active.letter}:[/white].[/bold green]")
+        raise typer.Exit(0)
+    where = f" for project '{active.project}' at '{active.letter}:'" if active is not None and active.letter else ""
+    print(f"[bold red]ERROR: A mount daemon is already running{where}.[/bold red]")
+    print("[yellow]Please run 'accli mount stop' to unmount before starting a new mount.[/yellow]")
+    raise typer.Exit(1)
+
+
+def resolve_windows_start_mount_point(
+    mount_point: Optional[Path],
+    project_slug: Optional[str] = None,
+    config_dir: Path = PROGRAM_DATA_DIR,
+) -> Path:
+    """Pick the drive letter for a new mount, after reclaiming letters left by earlier mounts.
+    Starting the mount that is already running is a no-op (exit 0); any other second mount is refused."""
     system = get_system()
+    requested = _parse_drive_arg(mount_point) if mount_point is not None else None
     if is_nfs_daemon_running():
-        print(f"[bold red]ERROR: A mount daemon is already running{_active_daemon_description(config_dir)}.[/bold red]")
-        print("[yellow]Please run 'accli mount stop' to unmount before starting a new mount.[/yellow]")
-        raise typer.Exit(1)
+        _exit_for_running_daemon(system, config_dir, project_slug, requested)
 
     # No daemon runs, so any accli loopback symlink the NFS client does not track is a leftover of
     # sleep or a crash; removing it keeps the letter from drifting (W: -> X: -> Y:).
@@ -273,7 +305,6 @@ def resolve_windows_start_mount_point(mount_point: Optional[Path], config_dir: P
     if reclaimed:
         print(f"[cyan]Reclaimed drive letter(s) left by an earlier mount: [white]{', '.join(reclaimed)}[/white][/cyan]")
 
-    requested = _parse_drive_arg(mount_point) if mount_point is not None else None
     if requested is not None and DriveInspector(system).state(requested).is_available:
         drive = f"{requested}:"
     else:
@@ -539,7 +570,7 @@ def start_windows_mount(
 def resolve_windows_stop_mount_point(mount_point: Optional[Path], config_dir: Path = PROGRAM_DATA_DIR) -> Path:
     """The drive to unmount: the argument, else this user's last mount, else the task config, else W:."""
     system = get_system()
-    active = _active_letter(system, config_dir)
+    active = (active_mount(system, config_dir) or ActiveMount(None, None)).letter
     if mount_point is None:
         requested = active or "W"
         print(f"[cyan]No mount point specified. Selected active mount point: [bold white]{requested}:[/bold white][/cyan]")
@@ -558,14 +589,6 @@ def resolve_windows_stop_mount_point(mount_point: Optional[Path], config_dir: Pa
         print(f"[yellow]To stop the server, please run: accli mount stop {active}:[/yellow]")
         raise typer.Exit(1)
     return Path(f"{requested}:")
-
-
-def _active_letter(system: WindowsSystem, config_dir: Path) -> Optional[str]:
-    """The letter of this user's mount (ledger), else of the task's config. Older versions also
-    accepted folders as mount points; those cannot be stopped here and are ignored."""
-    record = ledger.load(system)
-    cfg = load_windows_mount_config(config_dir) or {}
-    return normalize_drive_letter(record.drive if record is not None else cfg.get("mount_point") or "")
 
 
 def _unmap_in_user_session(

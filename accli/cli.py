@@ -1335,7 +1335,7 @@ def mount_start(
 
     # Standardize mount_point and handle defaults / auto-selection
     if sys_name == "Windows":
-        mount_point_abs = windows_mount.resolve_windows_start_mount_point(mount_point)
+        mount_point_abs = windows_mount.resolve_windows_start_mount_point(mount_point, project_slug)
     else:
         if mount_point is None:
             mnt_dir = Path.home() / "accelerator" / "mnt" / project_slug

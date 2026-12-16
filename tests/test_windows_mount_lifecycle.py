@@ -55,7 +55,7 @@ class FakeWindowsTestCase(unittest.TestCase):
     # ------------------------------------------------------------------ helpers
 
     def start(self, drive: str = "W:", project: str = "demo") -> Path:
-        mount_point = windows_mount.resolve_windows_start_mount_point(Path(drive) if drive else None, config_dir=self.config_dir)
+        mount_point = windows_mount.resolve_windows_start_mount_point(Path(drive) if drive else None, project, config_dir=self.config_dir)
         hf_mount_bin = self.tmp / "hf-mount-nfs.exe"
         hf_mount_bin.write_bytes(b"bin")
         windows_mount.start_windows_mount(

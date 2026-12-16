@@ -125,6 +125,43 @@ class TestPartialFailures(FakeWindowsTestCase):
         self.assertNotIn("W", self.win.drives)
 
 
+class TestStartIsIdempotent(FakeWindowsTestCase):
+    def start_again(self, drive, project):
+        with self.assertRaises(typer.Exit) as ctx:
+            windows_mount.resolve_windows_start_mount_point(Path(drive) if drive else None, project, config_dir=self.config_dir)
+        return ctx.exception.exit_code
+
+    def test_same_mount_again_succeeds_without_touching_it_and_anything_else_is_refused(self):
+        cases = [
+            ("same project, no letter", None, "demo", 0),
+            ("same project, same letter", "w", "demo", 0),
+            ("same project, other letter", "X:", "demo", 1),
+            ("other project", None, "other", 1),
+        ]
+        for name, drive, project, exit_code in cases:
+            with self.subTest(name):
+                self.setUp()
+                self.start(project="demo")
+                commands, daemon = len(self.win.commands), self.win.daemon
+                self.assertEqual(self.start_again(drive, project), exit_code)
+                self.assertEqual(len(self.win.commands), commands, "nothing is run")
+                self.assertIs(self.win.daemon, daemon)
+                self.assertIn("W", self.win.drives)
+
+    def test_mount_from_an_older_version_counts_as_the_same_mount(self):
+        # Older versions wrote only ProgramData's config, no per-user record.
+        self.win.start_daemon()
+        self.win.add_nfs_drive("W", W_HOST)
+        (self.config_dir / "mount_config.json").write_text(json.dumps({"mount_point": "W:", "project_slug": "demo"}), encoding="utf-8")
+        self.assertEqual(self.start_again(None, "demo"), 0)
+        self.assertIn("already mounted at W:", self.output.getvalue())
+
+    def test_daemon_without_its_drive_is_refused_not_reported_as_mounted(self):
+        self.start(project="demo")
+        del self.win.drives["W"]
+        self.assertEqual(self.start_again(None, "demo"), 1)
+
+
 class TestUpgradeFromOlderVersions(FakeWindowsTestCase):
     def write_config(self, **config):
         (self.config_dir / "mount_config.json").write_text(json.dumps(config), encoding="utf-8")
