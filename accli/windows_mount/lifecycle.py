@@ -278,16 +278,18 @@ def exit_if_already_mounted(options: MountOptions, mount_point: Optional[Path]) 
     system = get_system()
     record = ledger.load(system)
     requested = _parse_drive_arg(mount_point) if mount_point is not None else None
+    # The running daemon must be the one this record was written for: a daemon started by anything
+    # that did not update the record (e.g. another accli version) has another PID.
     if (
         record is None
         or record.options != options
         or requested not in (None, normalize_drive_letter(record.drive))
-        or not is_nfs_daemon_running()
+        or system.process_ids(DAEMON_IMAGE) != [record.daemon_pid]
         or not _drive_answers(system, record)
     ):
         return
-    # The watcher may have died with an earlier logon session; keep exactly one running.
-    stop_nfs_watcher(record.drive)
+    # The watcher may have died with an earlier logon session. Its per-drive mutex makes a second
+    # copy exit at once, so starting one is safe whether or not it still runs.
     start_nfs_watcher(record.drive, interval=30)
     print(f"[bold green][OK] Project '{options.project_slug}' is already mounted at [white]{record.drive}[/white].[/bold green]")
     raise typer.Exit(0)
@@ -348,6 +350,9 @@ def _parse_drive_arg(mount_point: Path) -> str:
 
 def _finish_start(mount_point_abs: Path, options: MountOptions, launch: str, daemon_pid: Optional[int] = None) -> None:
     drive = drive_spec(mount_point_abs)
+    if daemon_pid is None:  # started by the task or through UAC: find it (its PID is visible, not openable)
+        running = get_system().process_ids(DAEMON_IMAGE)
+        daemon_pid = running[0] if len(running) == 1 else None
     record = MountRecord(drive=drive, host=loopback_host_for(drive), launch=launch, daemon_pid=daemon_pid, **asdict(options))
     ledger.save(get_system(), record)
     start_nfs_watcher(drive, interval=30)
@@ -586,7 +591,9 @@ def resolve_windows_stop_mount_point(mount_point: Optional[Path], config_dir: Pa
         requested = _parse_drive_arg(mount_point)
 
     # `net use <letter> /delete` would disconnect whatever the letter is, e.g. the user's SMB home drive.
-    if DriveInspector(system).state(requested) is DriveState.FOREIGN:
+    # Only the active mount's own letter may be stopped then, and only its daemon is ended.
+    taken_over = requested == active and is_nfs_daemon_running()
+    if DriveInspector(system).state(requested) is DriveState.FOREIGN and not taken_over:
         print(f"[bold red]ERROR: Drive '{requested}:' is not an Accelerator mount; leaving it untouched.[/bold red]")
         if active and active != requested:
             print(f"[yellow]The active mount is at '{active}:': accli mount stop {active}:[/yellow]")
@@ -689,39 +696,48 @@ def stop_windows_mount(mount_point_abs: Path) -> None:
     host = loopback_host_for(drive)
     hosts = (host, *LEGACY_LOOPBACK_HOSTS)
 
-    stop_nfs_watcher(drive)
-    if normalize_drive_letter(drive) in system.logical_drives() and not is_nfs_daemon_running():
-        _revive_daemon_for_unmount(system, drive, host)
+    # The letter may since have been taken by another drive (e.g. a login script's SMB share).
+    taken_over = DriveInspector(system).state(drive) is DriveState.FOREIGN
 
-    res, timed_out = _unmap_in_user_session(system, drive, hosts)
+    stop_nfs_watcher(drive)
+    if taken_over:
+        print(f"[yellow]{drive} is now another drive; leaving it connected and ending only the mount daemon.[/yellow]")
+        res, timed_out = None, False
+    else:
+        if normalize_drive_letter(drive) in system.logical_drives() and not is_nfs_daemon_running():
+            _revive_daemon_for_unmount(system, drive, host)
+        res, timed_out = _unmap_in_user_session(system, drive, hosts)
     cleanup.kill_stuck_nfs_tools(system)
     _terminate_daemon(system, mount_point_abs, drive, admin, record)
 
-    if timed_out:
+    if timed_out and is_windows_drive_mapped(drive):
         # The daemon is gone, so NfsRdr fails pending requests fast: finish what was skipped.
-        if is_windows_drive_mapped(drive):
-            retry = system.run([UMOUNT_EXE, "-f", drive], timeout=5, capture=True)
-            res = retry if retry is not None else res
+        retry = system.run([UMOUNT_EXE, "-f", drive], timeout=5, capture=True)
+        res = retry if retry is not None else res
+    if timed_out or taken_over:
         for h in hosts:
             system.run(["net", "use", unc_share(h), "/delete", "/y"], timeout=UNC_DELETE_TIMEOUT_SECS)
 
     cleanup.forget_persistent_mapping(system, drive)
     cleanup.reclaim_if_orphaned(system, drive)
     explorer.clear_loopback_labels(system)
-    _report_stop(system, drive, res)
+    _report_stop(system, drive, res, keep_letter=taken_over)
 
 
-def _report_stop(system: WindowsSystem, drive: str, res: Optional[CommandResult]) -> None:
-    """Success means: the letter is gone and no accli entry is left in ``HKCU\\Network``."""
+def _report_stop(system: WindowsSystem, drive: str, res: Optional[CommandResult], keep_letter: bool = False) -> None:
+    """Success means: the letter is gone (or, when it belongs to another drive now, the daemon is)
+    and no accli entry is left in ``HKCU\\Network``."""
     letter = normalize_drive_letter(drive)
     leftover = system.persistent_mapping(letter)
-    if letter in system.logical_drives() or (leftover is not None and leftover.is_accli_loopback_nfs):
+    still_mounted = is_nfs_daemon_running() if keep_letter else letter in system.logical_drives()
+    if still_mounted or (leftover is not None and leftover.is_accli_loopback_nfs):
         print("[yellow]Attempted to unmount. Please verify drive status manually using 'umount'.[/yellow]")
         if res is not None and res.stderr:
             print(f"[red]{res.stderr.strip()}[/red]")
         return
     ledger.clear(system, drive)
-    system.broadcast_drive_change(letter, arrival=False)
+    if not keep_letter:
+        system.broadcast_drive_change(letter, arrival=False)
     print("[bold green][OK] Mount stopped successfully.[/bold green]")
     print("[cyan]Note: If mounting again, please allow a few seconds for the Windows NFS network cache to clear.[/cyan]")
 

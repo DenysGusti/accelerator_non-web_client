@@ -56,6 +56,20 @@ class TestStopNeverTouchesWhatIsNotOurs(FakeWindowsTestCase):
         self.assertIsNone(self.win.daemon)
         self.assertNotIn("not an Accelerator mount", self.output.getvalue())
 
+    def test_daemon_whose_letter_was_taken_over_can_still_be_stopped(self):
+        # W: was mounted, then a login script mapped the user's SMB share to W:.
+        self.start()
+        smb_w = SMB_H.replace(";H:", ";W:")
+        self.win.drives["W"] = Drive(targets=[smb_w])
+        self.win.nfs_mounts.discard("W")
+        self.stop()
+        self.assertIsNone(self.win.daemon, "the daemon is ended")
+        self.assertEqual(self.win.drives["W"].targets, [smb_w], "the SMB drive is left connected")
+        self.assertEqual([c for c in self.win.ran("net", "use") if c[2] == "W:"], [])
+        self.assertNotIn(("broadcast", "W", False), self.win.events)
+        self.assertIsNone(ledger.load(self.win))
+        self.assertIn("Mount stopped successfully", self.output.getvalue())
+
     def test_refusal_points_at_the_active_mount(self):
         self.start()
         self.win.drives["H"] = Drive(targets=[SMB_H])
@@ -158,12 +172,15 @@ class TestStartIsIdempotent(FakeWindowsTestCase):
                 self.assertIs(self.win.daemon, daemon)
                 self.assertIn("W", self.win.drives)
 
-    def test_no_op_keeps_exactly_one_watcher(self):
+    def test_no_op_starts_a_watcher_without_stopping_or_killing_anything(self):
+        # A watcher that still runs holds its mutex, so the new one exits by itself; killing by the
+        # recorded PID could hit a reused PID (e.g. the user's own python.exe).
         self.start(project="demo")
         spawned = len([e for e in self.win.events if e[0] == "spawn_detached"])
         self.assertEqual(self.start_again(), 0)
         self.assertEqual(len([e for e in self.win.events if e[0] == "spawn_detached"]), spawned + 1)
-        self.assertIn(("signal_event", "Local\\accli_watcher_W_stop"), self.win.events, "the old one is told to stop")
+        self.assertNotIn("signal_event", [e[0] for e in self.win.events])
+        self.assertEqual(self.win.terminated_pids, [])
 
     def test_a_mount_that_cannot_be_proven_working_is_refused(self):
         def table_unknown(win):
@@ -178,7 +195,15 @@ class TestStartIsIdempotent(FakeWindowsTestCase):
         def record_lost(win):  # e.g. mounted by an older version: only ProgramData's config remains
             ledger.clear(win)
 
-        for arrange in (table_unknown, daemon_serves_another_letter, drive_gone, record_lost):
+        def daemon_replaced(win):  # restarted by something that did not update the record
+            win.start_daemon()
+
+        def daemon_not_recorded(win):
+            record = ledger.load(win)
+            ledger.save(win, replace(record, daemon_pid=None))
+
+        cases = (table_unknown, daemon_serves_another_letter, drive_gone, record_lost, daemon_replaced, daemon_not_recorded)
+        for arrange in cases:
             with self.subTest(arrange.__name__):
                 self.setUp()
                 self.start(project="demo")
