@@ -24,13 +24,13 @@ def start_nfs_watcher(mount_point: str, interval: int) -> None:
     neither see nor stop it.
     """
     system = get_system()
-    if system.is_admin():
-        print("[yellow]Explorer does not refresh by itself for a mount started from an administrator console: "
-              "run the same 'accli mount start' from a normal console to turn that on.[/yellow]")
-        return
     stop_event, pid_file = _names(system, mount_point)
     if system.event_exists(stop_event):
         return  # one already runs for this drive; a second would exit on its mutex and leave a stale PID file
+    if system.is_admin():
+        print("[yellow]Explorer does not refresh by itself for a mount started from an administrator console. "
+              "To have it refresh, mount from a normal console: 'accli mount stop', then 'accli mount start' there.[/yellow]")
+        return
     python = Path(sys.executable)
     pythonw = python.parent / "pythonw.exe"
     executable = str(pythonw) if pythonw.is_file() else str(python)

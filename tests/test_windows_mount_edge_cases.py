@@ -367,7 +367,14 @@ class TestWatcher(FakeWindowsTestCase):
         windows_mount.start_nfs_watcher("W:", interval=30)
         self.assertNotIn("spawn_detached", [e[0] for e in self.win.events])
         self.assertFalse(self.pid_file().exists())
-        self.assertIn("normal console", " ".join(self.output.getvalue().split()))
+        self.assertIn("'accli mount stop', then 'accli mount start'", " ".join(self.output.getvalue().split()))
+
+    def test_an_elevated_start_keeps_a_running_user_watcher_quietly(self):
+        self.win.live_events.add("Local\\accli_watcher_W_stop")
+        self.win.admin = True
+        windows_mount.start_nfs_watcher("W:", interval=30)
+        self.assertNotIn("spawn_detached", [e[0] for e in self.win.events])
+        self.assertNotIn("does not refresh", self.output.getvalue(), "no false warning")
 
     def test_an_elevated_stop_also_ends_the_users_watcher(self):
         # Access is one-way: an elevated session can open and end the normal watcher.
