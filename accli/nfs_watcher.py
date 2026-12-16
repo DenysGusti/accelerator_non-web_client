@@ -47,14 +47,9 @@ def log(msg: str):
 
 
 def get_sync_names(mount_point: str) -> tuple[str, str, Path]:
-    """
-    This drive's mutex, stop event and PID file. An elevated watcher has its own: a normal session
-    can neither open nor stop its objects (keep in step with windows_mount/watcher.py).
-    """
-    drive = Path(mount_point).drive.upper().rstrip(":")
-    suffix = "_admin" if ctypes.WinDLL("shell32").IsUserAnAdmin() else ""
-    tag = (drive or "DEFAULT") + suffix
-    return f"Local\\accli_watcher_{tag}_mutex", f"Local\\accli_watcher_{tag}_stop", Path.home() / ".accli" / f"nfs_watcher_{tag}.pid"
+    """This drive's mutex, stop event and PID file (keep in step with windows_mount/watcher.py)."""
+    drive = Path(mount_point).drive.upper().rstrip(":") or "DEFAULT"
+    return f"Local\\accli_watcher_{drive}_mutex", f"Local\\accli_watcher_{drive}_stop", Path.home() / ".accli" / f"nfs_watcher_{drive}.pid"
 
 
 def get_open_explorer_paths(script_path: Path, mount_point: str) -> list[str]:

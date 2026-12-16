@@ -174,7 +174,7 @@ class TestRealWindowsSmoke(unittest.TestCase):
 
         system = WindowsSystem()
         mutex, stop_event, pid_file = nfs_watcher.get_sync_names("W:")
-        self.assertEqual((stop_event, pid_file), watcher._names(system, "W:", system.is_admin()))
+        self.assertEqual((stop_event, pid_file), watcher._names(system, "W:"))
         self.assertEqual(mutex, stop_event.replace("_stop", "_mutex"))
 
     def test_start_process_passes_every_argument_intact(self):
