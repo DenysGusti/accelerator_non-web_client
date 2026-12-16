@@ -35,13 +35,6 @@ from . import internal_certs
 from .file_filter import UploadNotConfirmed, confirm_version_control, iter_selected_files
 from .version_checker import check_for_updates, get_upgrade_instruction
 from . import windows_mount
-from .windows_mount import (
-    cleanup_stuck_windows_mount_processes,
-    is_nfs_daemon_running,
-    is_windows_drive_mapped,
-    map_windows_network_drive,
-    stop_nfs_watcher,
-)
 
 warnings.filterwarnings('ignore')
 

@@ -31,7 +31,7 @@ classifiers = [
 ]
 
 [tool.setuptools]
-packages = ['accli']
+packages = ['accli', 'accli.windows_mount']
 
 [tool.setuptools.package-data]
 accli = ["*.ps1", "*.png", "*.ico", "*.crt"]
