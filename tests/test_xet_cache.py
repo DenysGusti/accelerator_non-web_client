@@ -27,6 +27,8 @@ def home(tmp_path, monkeypatch):
     monkeypatch.delenv("SUDO_USER", raising=False)
     monkeypatch.delenv("PKEXEC_UID", raising=False)
     monkeypatch.setattr(xet_cache, "_mount_running", lambda: False)
+    # On Windows the cache lives in C:\\ProgramData, not under HOME: never touch the real one.
+    monkeypatch.setattr(xet_cache, "cache_base_dir", lambda: tmp_path / ".accli" / "cache")
     return tmp_path
 
 

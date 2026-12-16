@@ -509,8 +509,11 @@ class TestCertificateFromServer(unittest.TestCase):
         # While the storage server switches over, both certificates must work.
         with self._server_says(make_cert()):
             internal_certs.refresh_from_server("https://acc.example", "tok")
-        with mock.patch.object(internal_certs, "_USER_SSL_CERT_FILE", None):
+        system_bundle = self.tmp / "system-ca.pem"
+        system_bundle.write_text("# the system's trusted certificates\n")
+        with mock.patch.object(internal_certs, "_system_bundle", return_value=system_bundle):
             text = internal_certs.apply_cert_bundle().read_text()
+        self.assertIn("# the system's trusted certificates", text)  # system CAs kept
         self.assertIn(internal_certs.cert_path().read_text().strip(), text)  # old (shipped)
         self.assertIn(internal_certs.current_cert().pem.strip(), text)  # new (from server)
 
