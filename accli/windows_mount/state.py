@@ -22,7 +22,8 @@ class DriveState(enum.Enum):
     """Nothing uses the letter."""
 
     LIVE = "live"
-    """An accli loopback NFS drive the Windows NFS client still tracks (or might: unknown)."""
+    """An accli loopback NFS drive the Windows NFS client still tracks (or might: unknown), including
+    one mirrored from the other logon session of this user (``EnableLinkedConnections``)."""
 
     ORPHANED = "orphaned"
     """A loopback NFS symlink in this session that the NFS client no longer tracks (left by sleep,
@@ -49,6 +50,8 @@ class DriveObservation:
     loopback_target: Optional[MrxNfsTarget]
     """This session's accli loopback MRxNfs DOS target for the letter, if any."""
     persistent: Optional[PersistentMapping]
+    mirrored: bool = False
+    """An accli loopback target of the other logon session: accli's, but not this session's to remove."""
 
     @property
     def persistent_is_accli(self) -> bool:
@@ -77,7 +80,7 @@ def classify(obs: DriveObservation, nfs_client_mounts: Optional[Set[str]]) -> Dr
         if nfs_client_mounts is not None and obs.letter not in nfs_client_mounts:
             return DriveState.ORPHANED
         return DriveState.LIVE
-    if obs.persistent_is_accli:
+    if obs.persistent_is_accli or obs.mirrored:
         return DriveState.LIVE
     return DriveState.FOREIGN
 
@@ -118,18 +121,17 @@ class DriveInspector:
         letter = normalize_drive_letter(drive)
         if letter is None:
             raise ValueError(f"not a drive letter: {drive!r}")
-        target = None
+        loopback = []
         if self.present(letter):
-            for raw in self._system.dos_device_targets(letter):
-                parsed = parse_mrxnfs_target(raw)
-                if parsed is not None and parsed.is_accli_loopback and parsed.belongs_to(letter, self.session_id):
-                    target = parsed
-                    break
+            parsed = (parse_mrxnfs_target(raw) for raw in self._system.dos_device_targets(letter))
+            loopback = [t for t in parsed if t is not None and t.is_accli_loopback]
+        own = next((t for t in loopback if t.belongs_to(letter, self.session_id)), None)
         return DriveObservation(
             letter=letter,
             present=self.present(letter),
-            loopback_target=target,
+            loopback_target=own,
             persistent=self._system.persistent_mapping(letter),
+            mirrored=own is None and bool(loopback),
         )
 
     def state(self, drive: str) -> DriveState:

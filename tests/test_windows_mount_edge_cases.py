@@ -26,7 +26,6 @@ class TestStopNeverTouchesWhatIsNotOurs(FakeWindowsTestCase):
             ("an NFS share on a real server", lambda w: w.add_nfs_drive("H", "fileserver.corp"), "H"),
             ("a disconnected SMB entry", lambda w: w.add_stale_persistent("H", "srv", provider="Microsoft Windows Network"), "H"),
             ("a local disk", lambda w: None, "C"),
-            ("a live link mirrored from the other logon session", lambda w: w.add_nfs_drive("H", "127.0.0.1", tracked=False, session=OTHER_SESSION), "H"),
         ]
         for name, arrange, letter in cases:
             with self.subTest(name):
@@ -38,6 +37,22 @@ class TestStopNeverTouchesWhatIsNotOurs(FakeWindowsTestCase):
                 self.assertEqual((self.win.drives, self.win.persistent), before)
                 self.assertEqual(self.win.ran("net", "use"), [])
                 self.assertIn("not an Accelerator mount", self.output.getvalue())
+
+    def test_no_argument_does_not_bypass_the_check(self):
+        # No record and no config: stop defaults to W:, which here is the user's SMB drive.
+        self.win.drives["W"] = Drive(targets=[SMB_H.replace(";H:", ";W:")])
+        with self.assertRaises(typer.Exit):
+            self.stop()
+        self.assertIn("W", self.win.drives)
+        self.assertEqual(self.win.ran("net", "use"), [])
+
+    def test_a_mount_made_in_the_other_session_can_be_stopped(self):
+        # Mounted from an elevated prompt, stopped from a normal one: linked connections mirror W:.
+        self.win.start_daemon()
+        self.win.add_nfs_drive("W", W_HOST, session=OTHER_SESSION)
+        self.stop("W:")
+        self.assertIsNone(self.win.daemon)
+        self.assertNotIn("not an Accelerator mount", self.output.getvalue())
 
     def test_refusal_points_at_the_active_mount(self):
         self.start()
@@ -110,6 +125,30 @@ class TestPartialFailures(FakeWindowsTestCase):
         self.assertNotIn("W", self.win.drives)
 
 
+class TestUpgradeFromOlderVersions(FakeWindowsTestCase):
+    def write_config(self, **config):
+        (self.config_dir / "mount_config.json").write_text(json.dumps(config), encoding="utf-8")
+
+    def test_stop_without_a_record_uses_the_old_task_config(self):
+        # Mounted by a version without the per-user record: only ProgramData's config knows the letter.
+        self.win.start_daemon()
+        self.win.add_nfs_drive("X", loopback_host_for("X:"))
+        self.write_config(mount_point="X:", project_slug="p")
+        self.assertEqual(self.stop(), Path("X:"))
+        self.assert_clean("X")
+
+    def test_folder_mount_point_in_an_old_config_does_not_crash_stop(self):
+        self.write_config(mount_point="C:\\mnt\\proj", project_slug="p")
+        self.assertEqual(self.stop(), Path("W:"))
+        self.assertIn("Mount stopped successfully", self.output.getvalue())
+
+    def test_old_legacy_host_mapping_is_cleaned(self):
+        # Versions before the per-letter host mapped every drive to 127.0.0.1.
+        self.win.add_stale_persistent("W", "127.0.0.1")
+        self.stop("W:")
+        self.assertNotIn("W", self.win.persistent)
+
+
 class TestLedger(FakeWindowsTestCase):
     def test_corrupt_or_foreign_records_are_harmless(self):
         path = self.win.user_state_dir() / ledger.LEDGER_FILENAME
@@ -160,6 +199,23 @@ class TestWatcher(FakeWindowsTestCase):
         windows_mount.stop_nfs_watcher("W:")
         self.assertFalse(self.pid_file().exists())
         self.assertEqual(self.win.terminated_pids, [])
+
+
+class TestNoNeedlessWaitsOrPrompts(FakeWindowsTestCase):
+    def setUp(self):
+        super().setUp()
+        self.win.tasks.clear()  # elevated / UAC setup: no scheduled tasks
+
+    def test_reviving_without_the_task_does_not_wait_for_the_portmapper(self):
+        self.win.add_nfs_drive("W", W_HOST)
+        start = self.win.clock
+        self.stop("W:")
+        self.assertLess(self.win.clock - start, 5.0)
+
+    def test_stop_with_no_daemon_shows_no_uac_prompt(self):
+        self.win.add_stale_persistent("W", W_HOST)
+        self.stop("W:")
+        self.assertEqual(self.win.waited_for_person, [])
 
 
 class TestStatusEdges(FakeWindowsTestCase):

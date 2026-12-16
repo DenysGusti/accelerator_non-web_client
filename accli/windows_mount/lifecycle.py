@@ -539,29 +539,33 @@ def start_windows_mount(
 def resolve_windows_stop_mount_point(mount_point: Optional[Path], config_dir: Path = PROGRAM_DATA_DIR) -> Path:
     """The drive to unmount: the argument, else this user's last mount, else the task config, else W:."""
     system = get_system()
-    record = ledger.load(system)
-    cfg = load_windows_mount_config(config_dir)
-    active = record.drive if record is not None else (cfg.get("mount_point") if cfg else None)
-
+    active = _active_letter(system, config_dir)
     if mount_point is None:
-        mount_point_abs = Path(active) if active else Path("W:")
-        print(f"[cyan]No mount point specified. Selected active mount point from config: [bold white]{mount_point_abs}[/bold white][/cyan]")
-        return mount_point_abs
+        requested = active or "W"
+        print(f"[cyan]No mount point specified. Selected active mount point: [bold white]{requested}:[/bold white][/cyan]")
+    else:
+        requested = _parse_drive_arg(mount_point)
 
-    requested = _parse_drive_arg(mount_point)
-    mount_point_abs = Path(f"{requested}:")
     # `net use <letter> /delete` would disconnect whatever the letter is, e.g. the user's SMB home drive.
     if DriveInspector(system).state(requested) is DriveState.FOREIGN:
-        print(f"[bold red]ERROR: Drive '{mount_point_abs}' is not an Accelerator mount; leaving it untouched.[/bold red]")
-        if active:
-            print(f"[yellow]The active mount is at '{Path(active)}': accli mount stop {Path(active)}[/yellow]")
+        print(f"[bold red]ERROR: Drive '{requested}:' is not an Accelerator mount; leaving it untouched.[/bold red]")
+        if active and active != requested:
+            print(f"[yellow]The active mount is at '{active}:': accli mount stop {active}:[/yellow]")
         raise typer.Exit(1)
     # Stopping kills the single daemon: refuse another letter unless it is itself an active drive.
-    if active and requested != normalize_drive_letter(active) and requested not in system.logical_drives() and is_nfs_daemon_running():
-        print(f"[bold red]ERROR: You requested to stop '{mount_point_abs}', but the active daemon is mounted at '{Path(active)}'.[/bold red]")
-        print(f"[yellow]To stop the server, please run: accli mount stop {Path(active)}[/yellow]")
+    if active and requested != active and requested not in system.logical_drives() and is_nfs_daemon_running():
+        print(f"[bold red]ERROR: You requested to stop '{requested}:', but the active daemon is mounted at '{active}:'.[/bold red]")
+        print(f"[yellow]To stop the server, please run: accli mount stop {active}:[/yellow]")
         raise typer.Exit(1)
-    return mount_point_abs
+    return Path(f"{requested}:")
+
+
+def _active_letter(system: WindowsSystem, config_dir: Path) -> Optional[str]:
+    """The letter of this user's mount (ledger), else of the task's config. Older versions also
+    accepted folders as mount points; those cannot be stopped here and are ignored."""
+    record = ledger.load(system)
+    cfg = load_windows_mount_config(config_dir) or {}
+    return normalize_drive_letter(record.drive if record is not None else cfg.get("mount_point") or "")
 
 
 def _unmap_in_user_session(
@@ -605,8 +609,8 @@ def _revive_daemon_for_unmount(system: WindowsSystem, drive: str, default_host: 
         return
     obs = DriveInspector(system).observe(drive)
     host = obs.host or default_host
-    system.run_task(MOUNT_TASK)
-    wait_for_nfs_portmapper(host, NFS_PORTMAPPER_PORT, 5.0)
+    if system.run_task(MOUNT_TASK):
+        wait_for_nfs_portmapper(host, NFS_PORTMAPPER_PORT, 5.0)
 
 
 def _terminate_daemon(system: WindowsSystem, mount_point_abs: Path, drive: str, admin: bool, record: Optional[MountRecord]) -> None:
@@ -633,7 +637,7 @@ def _terminate_daemon(system: WindowsSystem, mount_point_abs: Path, drive: str, 
             f"Where-Object {{ $_.CommandLine -like {ps_quote('*' + str(mount_point_abs) + '*')} }} | "
             "ForEach-Object { Stop-Process -Id $_.ProcessId -Force }"
         )
-    else:
+    elif is_nfs_daemon_running():  # no prompt when there is nothing to end
         print("[yellow]Notice: Task Scheduler gateway is not active. Requesting UAC elevation to terminate daemon...[/yellow]")
         system.run_waiting_for_person(powershell_command(
             "Start-Process powershell.exe -ArgumentList '-NoProfile -ExecutionPolicy Bypass -Command "
