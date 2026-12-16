@@ -12,12 +12,16 @@ DAEMON_IMAGE = "hf-mount-nfs.exe"
 MOUNT_TASK = "accli-mount-nfs"
 UMOUNT_TASK = "accli-umount-nfs"
 
-# Align the soft-mount RPC timeout above hf-mount's 30 s read_fetch_timeout so Windows NfsRdr does
-# not abandon and retry requests while a CAS fetch is still in flight (issue #52).
-NFS_MOUNT_SOFT_TIMEOUT_SECS = 35
-NFS_MOUNT_RETRIES = 1
+# A soft mount gives up on a request after timeout x (retry + 1) and then returns an empty result.
+# That budget must outlast hf-mount's 30 s read_fetch_timeout, so a slow CAS fetch is not cut off
+# (issue #52). Windows caps the per-try timeout of a new mount at 10 s whatever is requested
+# (`timeout=35` is shown as 10.0 and a stalled request fails after 20 s), so the budget comes from
+# retries: measured 40 s for 10 s x 4 tries. Soft mounts allow at most 10 retries.
+NFS_MOUNT_SOFT_TIMEOUT_SECS = 10
+NFS_MOUNT_RETRIES = 3
+NFS_MOUNT_RPC_BUDGET_SECS = NFS_MOUNT_SOFT_TIMEOUT_SECS * (NFS_MOUNT_RETRIES + 1)
 # Keep the mount.exe command timeout above the worst-case soft-mount RPC budget.
-NFS_MOUNT_CMD_TIMEOUT_SECS = NFS_MOUNT_SOFT_TIMEOUT_SECS * (NFS_MOUNT_RETRIES + 1) + 5
+NFS_MOUNT_CMD_TIMEOUT_SECS = NFS_MOUNT_RPC_BUDGET_SECS + 5
 NFS_PORTMAPPER_PORT = 111
 NFS_PORTMAPPER_WAIT_SECS = 15.0
 NFS_DRIVE_PROBE_TIMEOUT_SECS = 15.0

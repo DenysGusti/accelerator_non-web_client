@@ -73,12 +73,11 @@ class TestParsing(unittest.TestCase):
         ]:
             self.assertEqual(parsing.parse_nfs_client_mounts(output), expected, output)
 
-    def test_soft_mount_timeout_exceeds_hf_mount_read_fetch_timeout(self):
-        self.assertGreater(constants.NFS_MOUNT_SOFT_TIMEOUT_SECS, 30)
-        self.assertGreater(
-            constants.NFS_MOUNT_CMD_TIMEOUT_SECS,
-            constants.NFS_MOUNT_SOFT_TIMEOUT_SECS * (constants.NFS_MOUNT_RETRIES + 1),
-        )
+    def test_soft_mount_budget_outlasts_hf_mount_read_fetch_timeout(self):
+        self.assertLessEqual(constants.NFS_MOUNT_SOFT_TIMEOUT_SECS, 10, "Windows caps a new mount at 10 s per try")
+        self.assertLessEqual(constants.NFS_MOUNT_RETRIES, 10, "soft mounts allow 1-10 retries")
+        self.assertGreater(constants.NFS_MOUNT_RPC_BUDGET_SECS, 30, "hf-mount's read_fetch_timeout")
+        self.assertGreater(constants.NFS_MOUNT_CMD_TIMEOUT_SECS, constants.NFS_MOUNT_RPC_BUDGET_SECS)
 
 
 class TestClassify(unittest.TestCase):
