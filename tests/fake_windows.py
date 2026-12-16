@@ -108,14 +108,6 @@ class FakeWindows:
         self.removed_dos_devices: list[str] = []
         self.events: list[tuple] = []
         self.terminated_pids: list[int] = []
-        self.live_events: set[str] = set()
-        """Named events that exist in the session, e.g. a running watcher's stop event."""
-        self.elevated_events: set[str] = set()
-        """Of those, the ones an elevated process created: a normal session cannot open them."""
-        self.busy_events: set[str] = set()
-        """Of those, ones whose watcher is busy (e.g. a long refresh): signalled, they stay until it is ended."""
-        self.event_owners: dict[int, str] = {}
-        """PID -> the named event that process holds; ending the process removes the event."""
         self.timeline: list[tuple] = []
         """Commands (``("cmd", argv)``) and events in the order they happened."""
         self._next_pid = 4000
@@ -273,10 +265,7 @@ class FakeWindows:
         if self.daemon is not None and self.daemon.pid == pid and (self.admin or not self.daemon.elevated):
             self.stop_daemon()
             return True
-        if self.processes.pop(pid, None) is None:
-            return False
-        self.live_events.discard(self.event_owners.pop(pid, ""))
-        return True
+        return self.processes.pop(pid, None) is not None
 
     def kill_processes(self, image: str) -> None:
         self.killed_images.append(image)
@@ -410,16 +399,9 @@ class FakeWindows:
     def broadcast_drive_change(self, letter: str, arrival: bool) -> None:
         self._event(("broadcast", letter, arrival))
 
-    def event_exists(self, name: str) -> bool:
-        return name in self.live_events
-
     def signal_event(self, name: str) -> bool:
         self._event(("signal_event", name))
-        if name not in self.live_events or (name in self.elevated_events and not self.admin):
-            return False
-        if name not in self.busy_events:
-            self.live_events.discard(name)  # the watcher exits
-        return True
+        return False
 
     def user_state_dir(self) -> Path:
         return self.state_dir

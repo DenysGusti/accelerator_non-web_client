@@ -158,25 +158,6 @@ class TestRealWindowsSmoke(unittest.TestCase):
         self.assertFalse(system.task_exists("accli-no-such-task"))
         self.assertFalse(system.signal_event("Local\\accli-no-such-event"))
 
-    def test_event_exists_also_when_access_is_denied(self):
-        # Like an elevated watcher's stop event seen from a normal session: it exists, opening it is denied.
-        base = f"Local\\accli_test_{os.getpid()}"
-        self.create_event(base + "_open")
-        self.create_event(base + "_denied", sddl="D:(D;;GA;;;WD)")
-        system = WindowsSystem()
-        self.assertFalse(system.event_exists(base + "_absent"))
-        self.assertTrue(system.event_exists(base + "_open"))
-        self.assertTrue(system.event_exists(base + "_denied"))
-
-    def test_watcher_and_accli_agree_on_the_watchers_names(self):
-        from accli import nfs_watcher
-        from accli.windows_mount import watcher
-
-        system = WindowsSystem()
-        mutex, stop_event, pid_file = nfs_watcher.get_sync_names("W:")
-        self.assertEqual((stop_event, pid_file), watcher._names(system, "W:"))
-        self.assertEqual(mutex, stop_event.replace("_stop", "_mutex"))
-
     def test_start_process_passes_every_argument_intact(self):
         # The UAC launch and the setup script go through Start-Process; paths under a profile like
         # "C:\\Users\\John Doe" must not split.
@@ -190,25 +171,6 @@ class TestRealWindowsSmoke(unittest.TestCase):
             )
             subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", command], timeout=60, check=True)
             self.assertEqual(json.loads(out.read_text(encoding="utf-8")), args)
-
-    def create_event(self, name, sddl=None):
-        import ctypes
-
-        class SecurityAttributes(ctypes.Structure):
-            _fields_ = [("nLength", ctypes.c_ulong), ("lpSecurityDescriptor", ctypes.c_void_p), ("bInheritHandle", ctypes.c_int)]
-
-        attributes = None
-        if sddl is not None:
-            descriptor = ctypes.c_void_p()
-            advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
-            self.assertTrue(advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, 1, ctypes.byref(descriptor), None))
-            attributes = ctypes.byref(SecurityAttributes(ctypes.sizeof(SecurityAttributes), descriptor, 0))
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        kernel32.CreateEventW.restype = ctypes.c_void_p
-        handle = kernel32.CreateEventW(attributes, True, False, name)
-        self.assertTrue(handle)
-        self.addCleanup(kernel32.CloseHandle, ctypes.c_void_p(handle))
-
 
 if __name__ == "__main__":
     unittest.main()

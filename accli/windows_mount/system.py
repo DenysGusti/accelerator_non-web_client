@@ -38,7 +38,6 @@ _NFS_PERSISTENT_KEY = "Software\\Microsoft\\ClientForNFS\\CurrentVersion\\Persis
 _SERVICE_RUNNING = 4
 _TH32CS_SNAPPROCESS = 0x00000002
 _PROCESS_TERMINATE = 0x0001
-_ERROR_ACCESS_DENIED = 5
 
 
 def _creationflags(flags: int) -> int:
@@ -730,25 +729,6 @@ class WindowsSystem:
                     ole32.CoTaskMemFree(pidl)
         except Exception:
             pass
-
-    def event_exists(self, name: str) -> bool:
-        """Whether a named event exists in this logon session (a watcher holds its stop event)."""
-        try:
-            import ctypes
-            from ctypes import wintypes
-
-            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-            kernel32.OpenEventW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
-            kernel32.OpenEventW.restype = wintypes.HANDLE
-            kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
-            handle = kernel32.OpenEventW(0x00100000, False, name)  # SYNCHRONIZE
-            if not handle:
-                # An elevated watcher's event exists but cannot be opened from a normal session.
-                return ctypes.get_last_error() == _ERROR_ACCESS_DENIED
-            kernel32.CloseHandle(handle)
-            return True
-        except Exception:
-            return False
 
     def signal_event(self, name: str) -> bool:
         """Set an existing named event (cooperative shutdown of the watcher). False if absent."""

@@ -46,10 +46,10 @@ def log(msg: str):
         pass
 
 
-def get_sync_names(mount_point: str) -> tuple[str, str, Path]:
-    """This drive's mutex, stop event and PID file (keep in step with windows_mount/watcher.py)."""
+def get_sync_names(mount_point: str) -> tuple[str, str]:
+    """Returns unique Named Mutex and Event names based on mount drive."""
     drive = Path(mount_point).drive.upper().rstrip(":") or "DEFAULT"
-    return f"Local\\accli_watcher_{drive}_mutex", f"Local\\accli_watcher_{drive}_stop", Path.home() / ".accli" / f"nfs_watcher_{drive}.pid"
+    return f"Local\\accli_watcher_{drive}_mutex", f"Local\\accli_watcher_{drive}_stop"
 
 
 def get_open_explorer_paths(script_path: Path, mount_point: str) -> list[str]:
@@ -166,25 +166,20 @@ def run_watcher(mount_point: str, interval: float):
     script_path = Path(__file__).parent / "refresh_explorer.ps1"
     interval_ms = max(500, int(interval * 1000))
 
-    mutex_name, stop_event_name, pid_file = get_sync_names(mount_point)
+    mutex_name, stop_event_name = get_sync_names(mount_point)
 
     # 1. Single-instance protection via Named Mutex
     ctypes.set_last_error(0)
     mutex = kernel32.CreateMutexW(None, True, mutex_name)
-    # No handle: it exists but cannot be opened, so single-instance cannot be guaranteed.
-    if not mutex or ctypes.get_last_error() == ERROR_ALREADY_EXISTS:
+    if ctypes.get_last_error() == ERROR_ALREADY_EXISTS:
         log(f"Another watcher is already active for {drive_root} ({mutex_name}). Exiting.")
         sys.exit(0)
 
-    # 2. Named Event for clean cooperative shutdown. accli stops a watcher only through it (and kills
-    # one only while its event is still alive), so a watcher without it must not run.
+    # 2. Named Event for clean cooperative shutdown
     stop_event = kernel32.CreateEventW(None, True, False, stop_event_name)
-    if not stop_event:
-        log(f"Could not create the stop event {stop_event_name}. Exiting.")
-        kernel32.CloseHandle(mutex)
-        sys.exit(0)
 
     # 3. Write user-scoped fallback PID file
+    pid_file = Path.home() / ".accli" / "nfs_watcher.pid"
     try:
         pid_file.parent.mkdir(parents=True, exist_ok=True)
         pid_file.write_text(str(os.getpid()), encoding="utf-8")
@@ -198,11 +193,14 @@ def run_watcher(mount_point: str, interval: float):
     try:
         while True:
             # Sleep via WaitForSingleObject: 0% CPU, immediate wakeup on stop signal
-            wait_res = kernel32.WaitForSingleObject(stop_event, interval_ms)
-            if wait_res == WAIT_OBJECT_0:
-                log("Stop event signaled. Gracefully exiting watcher.")
-                break
-            if wait_res == WAIT_FAILED:
+            if stop_event:
+                wait_res = kernel32.WaitForSingleObject(stop_event, interval_ms)
+                if wait_res == WAIT_OBJECT_0:
+                    log("Stop event signaled. Gracefully exiting watcher.")
+                    break
+                if wait_res == WAIT_FAILED:
+                    time.sleep(interval_ms / 1000.0)
+            else:
                 time.sleep(interval_ms / 1000.0)
 
             # If drive is unmounted or inaccessible, idle until available
@@ -251,8 +249,10 @@ def run_watcher(mount_point: str, interval: float):
                 pid_file.unlink()
         except Exception:
             pass
-        kernel32.CloseHandle(stop_event)
-        kernel32.CloseHandle(mutex)
+        if stop_event:
+            kernel32.CloseHandle(stop_event)
+        if mutex:
+            kernel32.CloseHandle(mutex)
         log("Watcher terminated.")
 
 

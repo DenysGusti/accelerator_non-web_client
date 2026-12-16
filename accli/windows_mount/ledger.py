@@ -39,7 +39,7 @@ class MountRecord:
     launch: str
     """How the daemon was started: ``"task"``, ``"admin"`` or ``"uac"``."""
     daemon_pid: int | None = None
-    """The daemon this mount started; None if it could not be told apart from other daemons."""
+    """Known only when accli spawned the daemon itself (elevated session)."""
     started_at: float = field(default_factory=time.time)
     server_url: str = ""
     """Empty in records of v2.3.5 pre-releases: never equal to a real request."""
