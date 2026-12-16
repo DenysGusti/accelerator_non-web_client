@@ -1,6 +1,7 @@
 """The OS boundary: hard-timeout commands, the boundary rule, and the fake's fidelity to it."""
 
 import inspect
+import json
 import os
 import re
 import shutil
@@ -13,7 +14,7 @@ from pathlib import Path
 from unittest import mock
 
 from accli.windows_mount import system as system_mod
-from accli.windows_mount.system import WindowsSystem, run_with_hard_timeout
+from accli.windows_mount.system import WindowsSystem, ps_quote, run_with_hard_timeout, start_process_arguments
 
 from fake_windows import FakeWindows
 
@@ -153,6 +154,20 @@ class TestRealWindowsSmoke(unittest.TestCase):
         self.assertFalse(system.event_exists(base + "_absent"))
         self.assertTrue(system.event_exists(base + "_open"))
         self.assertTrue(system.event_exists(base + "_denied"))
+
+    def test_start_process_passes_every_argument_intact(self):
+        # The UAC launch and the setup script go through Start-Process; paths under a profile like
+        # "C:\\Users\\John Doe" must not split.
+        args = ["C:\\Users\\John Doe\\db.json", "it's", 'say "hi"', "C:\\dir with space\\", "", "W:"]
+        with tempfile.TemporaryDirectory(prefix="accli test ") as tmp:
+            script, out = Path(tmp) / "show argv.py", Path(tmp) / "argv.json"
+            script.write_text("import json, sys\nopen(sys.argv[1], 'w').write(json.dumps(sys.argv[2:]))\n", encoding="utf-8")
+            command = (
+                f"Start-Process -FilePath {ps_quote(sys.executable)} "
+                f"-ArgumentList {start_process_arguments([script, out, *args])} -Wait -NoNewWindow"
+            )
+            subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", command], timeout=60, check=True)
+            self.assertEqual(json.loads(out.read_text(encoding="utf-8")), args)
 
     def create_event(self, name, sddl=None):
         import ctypes

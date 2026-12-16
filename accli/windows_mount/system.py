@@ -63,6 +63,14 @@ def ps_quote(value: str) -> str:
     return "'" + str(value).replace("'", "''") + "'"
 
 
+def start_process_arguments(args: Sequence[str]) -> str:
+    """
+    ``Start-Process -ArgumentList`` value: one quoted command line. Given an array, PowerShell
+    (5.1 and 7) joins it with spaces without quoting, so an argument with a space splits.
+    """
+    return ps_quote(subprocess.list2cmdline([str(a) for a in args]))
+
+
 def run_with_hard_timeout(
     cmd: Sequence[str],
     timeout: float,

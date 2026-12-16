@@ -15,7 +15,7 @@ from rich import print
 
 from .. import internal_certs
 from .constants import MOUNT_TASK, PROGRAM_DATA_DIR
-from .system import get_system, powershell_command
+from .system import get_system, powershell_command, start_process_arguments
 
 _ACCLI_DIR = Path(__file__).resolve().parent.parent
 _AUDIT_TIMEOUT_SECS = 60
@@ -293,16 +293,14 @@ def enable_windows_nfs_features(
             print(f"[bold red]ERROR: {e}[/bold red]")
             raise typer.Exit(1)
 
-        escaped_temp_file = str(temp_file_path).replace("'", "''")
-        escaped_temp_cert = str(temp_cert_path).replace("'", "''")
-        ps_params = [f'-CertPath "{escaped_temp_cert}"', f"-ExpectedThumbprint {storage_cert.sha1}"]
+        setup_args = ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", temp_file_path,
+                      "-CertPath", temp_cert_path, "-ExpectedThumbprint", storage_cert.sha1]
         if nfs_ok:
-            ps_params.append("-NfsAlreadyEnabled")
+            setup_args.append("-NfsAlreadyEnabled")
         if reg_ok:
-            ps_params.append("-RegAlreadyEnabled")
+            setup_args.append("-RegAlreadyEnabled")
         elevate_cmd = powershell_command(
-            f"Start-Process powershell.exe -ArgumentList '-NoProfile -ExecutionPolicy Bypass -File \"{escaped_temp_file}\" "
-            f"{' '.join(ps_params)}' -Verb RunAs -Wait"
+            f"Start-Process powershell.exe -ArgumentList {start_process_arguments(setup_args)} -Verb RunAs -Wait"
         )
         result = get_system().run_waiting_for_person(elevate_cmd)
         if result.returncode != 0:

@@ -41,7 +41,7 @@ from .ledger import MountOptions, MountRecord
 from .parsing import LEGACY_LOOPBACK_HOSTS, drive_spec, loopback_host_for, normalize_drive_letter, unc_share
 from .setup import load_windows_mount_config, print_log_tail, print_windows_mount_logs, stage_windows_mount_binaries
 from .state import DriveInspector, DriveState
-from .system import CommandResult, WindowsSystem, get_system, powershell_command, ps_quote
+from .system import CommandResult, WindowsSystem, get_system, powershell_command, ps_quote, start_process_arguments
 from .watcher import start_nfs_watcher, stop_nfs_watcher
 
 _DRIVE_ARG_RE = re.compile(r"^[a-zA-Z]:?[\\/]*$")
@@ -481,8 +481,9 @@ def _start_windows_mount_as_admin(*, options: MountOptions, mount_point_abs: Pat
 def _uac_daemon_command(hf_mount_bin: Path, args: Sequence[str], env: dict[str, str]) -> list[str]:
     env_setup = "".join(f"$env:{key}={ps_quote(env[key])}; " for key in _UAC_ENV_KEYS if key in env)
     env_setup += "$env:HF_MOUNT_SKIP_AUTO_MOUNT='1'; "
-    arg_list = ", ".join(ps_quote(a) for a in args[1:])
-    return powershell_command(f"{env_setup}Start-Process -FilePath {ps_quote(str(hf_mount_bin))} -ArgumentList @({arg_list}) -Verb RunAs")
+    return powershell_command(
+        f"{env_setup}Start-Process -FilePath {ps_quote(str(hf_mount_bin))} -ArgumentList {start_process_arguments(args[1:])} -Verb RunAs"
+    )
 
 
 def _start_windows_mount_via_uac(
