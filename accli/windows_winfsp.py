@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -18,6 +19,7 @@ from rich import print
 from . import windows_mount
 
 WINFSP_MSI_URL = "https://github.com/winfsp/winfsp/releases/download/v2.2/winfsp-2.2.26323.msi"
+WINFSP_MSI_SHA256 = "36CE01F9EEDBBE6842B7FB4BEDC79D7D4F71983E8ACEB6877B46A07B331C7E19"
 WINFSP_STATE_FILE = Path.home() / ".accli" / "winfsp_mount.json"
 WINFSP_LOG_FILE = Path.home() / ".accli" / "winfsp_mount.log"
 WINFSP_READY_TIMEOUT_SECS = 20.0
@@ -86,10 +88,22 @@ def ensure_winfsp_installed(no_prompt: Optional[bool] = None) -> None:
     try:
         resp = requests.get(WINFSP_MSI_URL, stream=True, timeout=60)
         resp.raise_for_status()
+        digest = hashlib.sha256()
         with open(msi_path, "wb") as f:
             for chunk in resp.iter_content(chunk_size=65536):
                 if chunk:
+                    digest.update(chunk)
                     f.write(chunk)
+        actual_sha256 = digest.hexdigest().upper()
+        if actual_sha256 != WINFSP_MSI_SHA256:
+            msi_path.unlink(missing_ok=True)
+            print(
+                f"[bold red]ERROR: WinFsp installer SHA256 mismatch "
+                f"(expected {WINFSP_MSI_SHA256}, got {actual_sha256}).[/bold red]"
+            )
+            raise typer.Exit(1)
+    except typer.Exit:
+        raise
     except Exception as e:
         print(f"[bold red]ERROR: Failed to download WinFsp installer: {e}[/bold red]")
         raise typer.Exit(1)
@@ -377,13 +391,52 @@ def start_windows_winfsp_mount(
     print("[cyan]Use 'accli mount stop' to unmount the drive.[/cyan]")
 
 
+def _winfsp_stop_event_name(mount_point: str) -> str:
+    """Compute the Named Event name matching `hf-mount`'s `stop_event_name_for_mount`."""
+    trimmed = mount_point.strip().rstrip("\\/")
+    if re.match(r"^[a-zA-Z]:$", trimmed):
+        tag = trimmed[0].upper()
+    else:
+        h = 0x811C9DC5
+        for b in trimmed.lower().encode("utf-8"):
+            h = ((h ^ b) * 0x01000193) & 0xFFFFFFFF
+        tag = f"{h:08x}"
+    return f"Local\\hf_mount_winfsp_{tag}_stop"
+
+
+def _signal_winfsp_stop_event(mount_point: str) -> bool:
+    """Signal the WinFsp daemon's Named Stop Event so it flushes pending writes and unmounts cleanly."""
+    try:
+        import ctypes
+
+        kernel32 = ctypes.windll.kernel32
+        kernel32.OpenEventW.argtypes = [ctypes.c_uint32, ctypes.c_bool, ctypes.c_wchar_p]
+        kernel32.OpenEventW.restype = ctypes.c_void_p
+        kernel32.SetEvent.argtypes = [ctypes.c_void_p]
+        kernel32.SetEvent.restype = ctypes.c_bool
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel32.CloseHandle.restype = ctypes.c_bool
+
+        event_modify_state = 0x0002
+        h = kernel32.OpenEventW(event_modify_state, False, _winfsp_stop_event_name(mount_point))
+        if not h:
+            return False
+        try:
+            return bool(kernel32.SetEvent(h))
+        finally:
+            kernel32.CloseHandle(h)
+    except Exception:
+        return False
+
+
 def stop_windows_winfsp_mount(
     mount_point: Optional[Path] = None,
     state_file: Path = WINFSP_STATE_FILE,
     stop_timeout_secs: float = WINFSP_STOP_TIMEOUT_SECS,
 ) -> bool:
     """
-    Stop a running WinFsp mount daemon.
+    Stop a running WinFsp mount daemon gracefully (via its Named Stop Event so pending writes
+    are flushed before unmount), falling back to ``taskkill /F`` only if it does not exit in time.
     Returns True if a WinFsp mount was found and stopped; False if no WinFsp mount was active.
     """
     state = load_winfsp_state(state_file)
@@ -408,28 +461,41 @@ def stop_windows_winfsp_mount(
     drive_root = f"{target_str}\\" if re.match(r"^[a-zA-Z]:$", target_str) else target_str
     print(f"[bold cyan]Stopping WinFsp mount at '[white]{target_str}[/white]'...[/bold cyan]")
 
-    if pid_alive and isinstance(pid, int):
-        subprocess.run(
-            ["taskkill", "/F", "/PID", str(pid)],
-            capture_output=True,
-            text=True,
-            errors="replace",
-            creationflags=CREATE_NO_WINDOW,
-        )
-    else:
-        subprocess.run(
-            ["taskkill", "/F", "/IM", "hf-mount-winfsp.exe"],
-            capture_output=True,
-            text=True,
-            errors="replace",
-            creationflags=CREATE_NO_WINDOW,
-        )
+    # 1. Request graceful flush + unmount via Named Event first.
+    graceful_exited = False
+    if _signal_winfsp_stop_event(target_str):
+        graceful_deadline = time.monotonic() + stop_timeout_secs
+        while time.monotonic() < graceful_deadline:
+            still_running = is_pid_running(pid) if (pid_alive and isinstance(pid, int)) else is_winfsp_process_running()
+            if not still_running and not os.path.exists(drive_root):
+                graceful_exited = True
+                break
+            time.sleep(0.15)
 
-    deadline = time.monotonic() + stop_timeout_secs
-    while time.monotonic() < deadline:
-        if not os.path.exists(drive_root):
-            break
-        time.sleep(0.15)
+    # 2. Fall back to force termination only if the graceful stop did not complete in time.
+    if not graceful_exited:
+        if pid_alive and isinstance(pid, int):
+            subprocess.run(
+                ["taskkill", "/F", "/PID", str(pid)],
+                capture_output=True,
+                text=True,
+                errors="replace",
+                creationflags=CREATE_NO_WINDOW,
+            )
+        else:
+            subprocess.run(
+                ["taskkill", "/F", "/IM", "hf-mount-winfsp.exe"],
+                capture_output=True,
+                text=True,
+                errors="replace",
+                creationflags=CREATE_NO_WINDOW,
+            )
+
+        deadline = time.monotonic() + stop_timeout_secs
+        while time.monotonic() < deadline:
+            if not os.path.exists(drive_root):
+                break
+            time.sleep(0.15)
 
     clear_winfsp_state(state_file)
     if not os.path.exists(drive_root):
