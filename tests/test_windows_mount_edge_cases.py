@@ -447,6 +447,33 @@ class TestWatcher(FakeWindowsTestCase):
         self.assertFalse(self.pid_file().exists())
         self.assertIn(pid, self.win.processes, "the fake keeps the process; only a kill would remove it")
 
+    def test_a_stop_right_after_a_start_waits_for_the_new_watcher(self):
+        # The watcher creates its event only once its interpreter has started (0.3 s here).
+        self.running_watcher()
+        self.win.live_events.discard(self.EVENT)
+        created_at, created = self.win.clock + 0.3, []
+        real_exists, real_signal = self.win.event_exists, self.win.signal_event
+
+        def watcher_starts():
+            if not created and self.win.clock >= created_at:
+                created.append(True)
+                self.win.live_events.add(self.EVENT)
+
+        def exists(name):
+            watcher_starts()
+            return real_exists(name)
+
+        def signal(name):
+            watcher_starts()
+            return real_signal(name)
+
+        with mock.patch.object(self.win, "event_exists", side_effect=exists), \
+                mock.patch.object(self.win, "signal_event", side_effect=signal):
+            windows_mount.stop_nfs_watcher("W:")
+            self.win.clock += 5  # later: a watcher that was missed would be running now
+            self.assertFalse(self.win.event_exists(self.EVENT), "the new watcher was stopped")
+        self.assertEqual(self.win.terminated_pids, [])
+
     def test_a_busy_watcher_is_ended_by_pid_only_if_the_pid_is_still_a_watcher(self):
         cases = [("the watcher", "pythonw.exe", True), ("a reused PID", "explorer.exe", False)]
         for name, image, killed in cases:

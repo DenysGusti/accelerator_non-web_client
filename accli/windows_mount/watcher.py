@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import sys
 from pathlib import Path
+from typing import Callable
 
 from rich import print
 
@@ -54,12 +55,16 @@ def stop_nfs_watcher(mount_point: str) -> None:
     stop_event, pid_file = _names(system, mount_point)
     pid = _recorded_pid(pid_file)
     pid_file.unlink(missing_ok=True)
+    is_watcher = bool(pid) and pid != os.getpid() and system.process_image(pid) in _WATCHER_IMAGES
+    if is_watcher and not system.event_exists(stop_event):
+        # Just started (e.g. a stop right after a start): it creates its event within moments.
+        _wait(system, lambda: system.event_exists(stop_event))
     if system.signal_event(stop_event):
-        if _wait_until_gone(system, stop_event):
+        if _wait(system, lambda: not system.event_exists(stop_event)):
             return
         # Still busy, e.g. inside a refresh of several seconds.
-        if pid and pid != os.getpid() and system.process_image(pid) in _WATCHER_IMAGES and system.terminate_process(pid):
-            if _wait_until_gone(system, stop_event):
+        if is_watcher and system.terminate_process(pid):
+            if _wait(system, lambda: not system.event_exists(stop_event)):
                 return
         print(f"[yellow]The Explorer watcher for {mount_point} is still finishing; if Explorer does not refresh "
               "after the next mount, run 'accli mount start' again.[/yellow]")
@@ -76,13 +81,13 @@ def _recorded_pid(pid_file: Path) -> int | None:
         return None
 
 
-def _wait_until_gone(system: WindowsSystem, stop_event: str, timeout: float = 2.0) -> bool:
-    """Whether the event (and so the watcher holding it) is gone within ``timeout``."""
+def _wait(system: WindowsSystem, condition: Callable[[], bool], timeout: float = 2.0) -> bool:
+    """Whether ``condition`` holds within ``timeout`` (e.g. the watcher's event appeared, or is gone)."""
     for _ in range(int(timeout / 0.1)):
-        if not system.event_exists(stop_event):
+        if condition():
             return True
         system.sleep(0.1)
-    return not system.event_exists(stop_event)
+    return condition()
 
 
 def _names(system: WindowsSystem, mount_point: str) -> tuple[str, Path]:
