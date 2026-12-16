@@ -18,7 +18,7 @@ import requests
 import typer
 from rich import print
 
-from . import windows_mount
+from . import internal_certs, windows_mount
 
 WINFSP_MSI_URL = "https://github.com/winfsp/winfsp/releases/download/v2.2/winfsp-2.2.26323.msi"
 WINFSP_MSI_SHA256 = "36CE01F9EEDBBE6842B7FB4BEDC79D7D4F71983E8ACEB6877B46A07B331C7E19"
@@ -71,7 +71,7 @@ def ensure_winfsp_installed(no_prompt: Optional[bool] = None) -> None:
         return
 
     if no_prompt is None:
-        no_prompt = os.environ.get("ACCLI_NO_PROMPT", "").strip().lower() in ("1", "true", "yes")
+        no_prompt = not internal_certs.can_prompt()
 
     if no_prompt:
         print(
@@ -403,19 +403,7 @@ def start_windows_winfsp_mount(
         except Exception:
             pass
 
-    deadline = time.monotonic() + ready_timeout_secs
-    ready = False
-    while time.monotonic() < deadline:
-        if proc.poll() is not None:
-            print(f"[bold red][ERROR] WinFsp mount exited early (exit code {proc.returncode}).[/bold red]")
-            _print_log_tail(log_file)
-            raise typer.Exit(1)
-        if _is_winfsp_stop_event_present(target_str) and os.path.exists(drive_root):
-            ready = True
-            break
-        time.sleep(0.2)
-
-    if not ready:
+    def _teardown_unready_proc() -> None:
         _signal_winfsp_stop_event(target_str)
         try:
             proc.wait(timeout=2.0)
@@ -429,6 +417,25 @@ def start_windows_winfsp_mount(
                     proc.wait(timeout=2.0)
                 except Exception:
                     pass
+
+    deadline = time.monotonic() + ready_timeout_secs
+    ready = False
+    try:
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                print(f"[bold red][ERROR] WinFsp mount exited early (exit code {proc.returncode}).[/bold red]")
+                _print_log_tail(log_file)
+                raise typer.Exit(1)
+            if _is_winfsp_stop_event_present(target_str) and os.path.exists(drive_root):
+                ready = True
+                break
+            time.sleep(0.2)
+    except KeyboardInterrupt:
+        _teardown_unready_proc()
+        raise
+
+    if not ready:
+        _teardown_unready_proc()
         print(f"[bold red][ERROR] Timed out waiting for WinFsp drive {target_str} to appear.[/bold red]")
         _print_log_tail(log_file)
         raise typer.Exit(1)

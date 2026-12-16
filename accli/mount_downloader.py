@@ -52,7 +52,7 @@ def get_binary_path(binary_name: str) -> Path:
 def is_binary_available(binary_name: str, version: str = DEFAULT_VERSION) -> bool:
     """Checks if a binary is available in the custom accli cache or the system PATH."""
     local_path = get_binary_path(binary_name)
-    version_file = BINARY_DIR / ".version"
+    version_file = BINARY_DIR / f".version-{binary_name}"
     
     if local_path.is_file():
         cached_version = None
@@ -144,6 +144,10 @@ def ensure_binaries(version: str = DEFAULT_VERSION, use_fuse: bool = False):
             if sys_name != "Windows":
                 current_stat = dest_path.stat().st_mode
                 dest_path.chmod(current_stat | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+            try:
+                (BINARY_DIR / f".version-{bin_name}").write_text(version)
+            except Exception:
+                pass
             print(f"[bold green][OK] Successfully cached {bin_name}[/bold green]")
 
         except requests.HTTPError as e:

@@ -1338,12 +1338,12 @@ def mount_start(
     _, mount_access_token, _ = exchange_refresh_token(project_slug)
     xet_cache.check_gc_id(server_url, mount_access_token)
 
-    # On Windows, refuse to start a second mount BEFORE downloading/replacing binaries
-    # (otherwise replacing a running hf-mount-winfsp.exe can fail and mis-trigger fallback).
+    # On Windows, refuse to start a second mount (whether WinFsp or NFS) BEFORE downloading
+    # or replacing binaries so two backends never share caches or collide on running executables.
     if sys_name == "Windows":
         if windows_winfsp.is_winfsp_mount_running():
             windows_winfsp.resolve_winfsp_start_mount_point(mount_point)
-        elif not use_fuse and windows_mount.is_nfs_daemon_running():
+        if windows_mount.is_nfs_daemon_running():
             windows_mount.resolve_windows_start_mount_point(mount_point)
 
     # Ensure binaries are downloaded and cached.

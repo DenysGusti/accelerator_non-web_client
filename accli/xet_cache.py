@@ -12,6 +12,7 @@ so clearing it never touches other Hugging Face tools or other servers.
 from __future__ import annotations
 
 import base64
+import functools
 import json
 import os
 import platform
@@ -44,6 +45,22 @@ SHARD_REJECTED_HINT = (
 
 # ---- Paths ----
 
+@functools.lru_cache(maxsize=1)
+def _windows_cache_base_dir() -> Path:
+    """Resolve Windows cache base directory once per process so it cannot flip mid-run."""
+    shared = Path("C:/ProgramData/accli/cache")
+    try:
+        shared.mkdir(parents=True, exist_ok=True)
+        probe = shared / f".accli-write-probe-{os.getpid()}"
+        probe.write_bytes(b"")
+        probe.unlink(missing_ok=True)
+        return shared
+    except PermissionError:
+        return Path.home() / ".accli" / "cache"
+    except OSError:
+        return shared
+
+
 def cache_base_dir() -> Path:
     """
     Base folder of accli's caches (shared by `mount start`, `copy`, `cache info`, `cache clear`).
@@ -51,17 +68,7 @@ def cache_base_dir() -> Path:
     `~/.accli/cache` if a non-admin user on a shared PC cannot write to ProgramData.
     """
     if platform.system() == "Windows":
-        shared = Path("C:/ProgramData/accli/cache")
-        try:
-            shared.mkdir(parents=True, exist_ok=True)
-            probe = shared / f".accli-write-probe-{os.getpid()}"
-            probe.write_bytes(b"")
-            probe.unlink(missing_ok=True)
-            return shared
-        except PermissionError:
-            return Path.home() / ".accli" / "cache"
-        except OSError:
-            return shared
+        return _windows_cache_base_dir()
     return Path.home() / ".accli" / "cache"
 
 

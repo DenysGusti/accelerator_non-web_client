@@ -378,10 +378,36 @@ class TestWindowsWinFsp(unittest.TestCase):
             )
 
     def test_xet_cache_base_dir_falls_back_to_home_on_permission_error(self):
+        xet_cache._windows_cache_base_dir.cache_clear()
+        try:
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch.object(xet_cache.platform, "system", return_value="Windows"))
+                stack.enter_context(mock.patch.object(Path, "mkdir", side_effect=PermissionError("denied")))
+                self.assertEqual(xet_cache.cache_base_dir(), Path.home() / ".accli" / "cache")
+        finally:
+            xet_cache._windows_cache_base_dir.cache_clear()
+
+    def test_ensure_winfsp_installed_uses_internal_certs_can_prompt(self):
         with contextlib.ExitStack() as stack:
-            stack.enter_context(mock.patch.object(xet_cache.platform, "system", return_value="Windows"))
-            stack.enter_context(mock.patch.object(Path, "mkdir", side_effect=PermissionError("denied")))
-            self.assertEqual(xet_cache.cache_base_dir(), Path.home() / ".accli" / "cache")
+            stack.enter_context(mock.patch.object(windows_winfsp, "is_winfsp_installed", return_value=False))
+            stack.enter_context(mock.patch.object(windows_winfsp.internal_certs, "can_prompt", return_value=False))
+            with self.assertRaises(typer.Exit) as ctx:
+                windows_winfsp.ensure_winfsp_installed()
+        self.assertEqual(ctx.exception.exit_code, 3)
+
+    def test_per_binary_version_files_are_independent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_dir = Path(tmp)
+            (bin_dir / "hf-mount-nfs.exe").write_bytes(b"old")
+            (bin_dir / ".version-hf-mount-nfs").write_text("v0.14.0", encoding="utf-8")
+            (bin_dir / "hf-mount-winfsp.exe").write_bytes(b"new")
+            (bin_dir / ".version-hf-mount-winfsp").write_text("v0.16.0-acc", encoding="utf-8")
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch.object(mount_downloader, "BINARY_DIR", bin_dir))
+                stack.enter_context(mock.patch.object(mount_downloader.platform, "system", return_value="Windows"))
+                stack.enter_context(mock.patch.object(mount_downloader.shutil, "which", return_value=None))
+                self.assertTrue(mount_downloader.is_binary_available("hf-mount-winfsp", "v0.16.0-acc"))
+                self.assertFalse(mount_downloader.is_binary_available("hf-mount-nfs", "v0.16.0-acc"))
 
     def test_xet_cache_detects_winfsp_process_on_windows(self):
         def fake_run(cmd, *args, **kwargs):
