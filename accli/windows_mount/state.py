@@ -85,6 +85,16 @@ def classify(obs: DriveObservation, nfs_client_mounts: set[str] | None) -> Drive
     return DriveState.FOREIGN
 
 
+def drive_state(system: WindowsSystem, drive: str) -> DriveState:
+    """One drive's state. To check several, share one DriveInspector: it queries each source once."""
+    return DriveInspector(system).state(drive)
+
+
+def observe_drive(system: WindowsSystem, drive: str) -> DriveObservation:
+    """What Windows reports about one drive, read now."""
+    return DriveInspector(system).observe(drive)
+
+
 class DriveInspector:
     """
     Observes and classifies drive letters. Queries the NFS client table (``mount.exe``, which can

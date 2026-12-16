@@ -42,6 +42,19 @@ class TestBoundaryRule(unittest.TestCase):
         enclosing_def = source[source.rfind("\n    def ", 0, unbounded[0]):]
         self.assertTrue(enclosing_def.startswith("\n    def run_waiting_for_person("))
 
+    def test_only_entry_points_fetch_the_system_and_only_once(self):
+        # Public functions fetch the (swappable) system once; private helpers receive it.
+        import ast
+
+        offenders = []
+        for path in sorted(PACKAGE_DIR.glob("*.py")):
+            for fn in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+                if isinstance(fn, ast.FunctionDef) and fn.name != "get_system":
+                    calls = sum(1 for c in ast.walk(fn) if isinstance(c, ast.Call) and getattr(c.func, "id", None) == "get_system")
+                    if calls > 1 or (calls and fn.name.startswith("_")):
+                        offenders.append(f"{path.name}: {fn.name} ({calls}x)")
+        self.assertEqual(offenders, [], "Pass `system` in instead")
+
     def test_fake_implements_every_public_method_with_the_same_parameters(self):
         for name, real in inspect.getmembers(WindowsSystem, inspect.isfunction):
             if name.startswith("_"):
@@ -154,6 +167,15 @@ class TestRealWindowsSmoke(unittest.TestCase):
         self.assertFalse(system.event_exists(base + "_absent"))
         self.assertTrue(system.event_exists(base + "_open"))
         self.assertTrue(system.event_exists(base + "_denied"))
+
+    def test_watcher_and_accli_agree_on_the_watchers_names(self):
+        from accli import nfs_watcher
+        from accli.windows_mount import watcher
+
+        system = WindowsSystem()
+        mutex, stop_event, pid_file = nfs_watcher.get_sync_names("W:")
+        self.assertEqual((stop_event, pid_file), watcher._names(system, "W:", system.is_admin()))
+        self.assertEqual(mutex, stop_event.replace("_stop", "_mutex"))
 
     def test_start_process_passes_every_argument_intact(self):
         # The UAC launch and the setup script go through Start-Process; paths under a profile like

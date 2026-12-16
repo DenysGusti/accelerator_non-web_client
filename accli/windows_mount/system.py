@@ -174,7 +174,7 @@ class WindowsSystem:
         log_handle = None
         try:
             log_path.parent.mkdir(parents=True, exist_ok=True)
-            log_handle = open(log_path, "a", encoding="utf-8")
+            log_handle = log_path.open("a", encoding="utf-8")
         except Exception:
             log_handle = None
         try:
@@ -453,14 +453,14 @@ class WindowsSystem:
         except Exception:
             return None
 
-    def path_exists(self, path: str) -> bool:
-        return Path(path).exists()
+    def path_exists(self, path: Path) -> bool:
+        return path.exists()
 
-    def list_dir(self, path: str) -> list[str]:
-        return os.listdir(path)
+    def list_dir(self, path: Path) -> list[str]:
+        return [entry.name for entry in path.iterdir()]
 
-    def stat(self, path: str) -> os.stat_result:
-        return os.stat(path)
+    def stat(self, path: Path) -> os.stat_result:
+        return path.stat()
 
     # ------------------------------------------------------------------ services & scheduled tasks
 

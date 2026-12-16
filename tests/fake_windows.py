@@ -321,13 +321,13 @@ class FakeWindows:
     def logon_session_id(self) -> str | None:
         return self.session
 
-    def _drive_of(self, path: str) -> Drive | None:
-        return self.drives.get(path[:1].upper()) if len(path) >= 2 and path[1] == ":" else None
+    def _drive_of(self, path: Path) -> Drive | None:
+        return self.drives.get(path.drive[:1].upper()) if path.drive.endswith(":") else None
 
-    def path_exists(self, path: str) -> bool:
+    def path_exists(self, path: Path) -> bool:
         return self._drive_of(path) is not None
 
-    def list_dir(self, path: str) -> list[str]:
+    def list_dir(self, path: Path) -> list[str]:
         if self.probe_error is not None:
             raise self.probe_error
         drive = self._drive_of(path)
@@ -335,7 +335,7 @@ class FakeWindows:
             raise FileNotFoundError(errno.ENOENT, "not found", path)
         return list(drive.files)
 
-    def stat(self, path: str):
+    def stat(self, path: Path):
         if self._drive_of(path) is None:
             raise FileNotFoundError(errno.ENOENT, "not found", path)
         return object()

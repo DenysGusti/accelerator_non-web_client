@@ -6,9 +6,10 @@ import os
 import sys
 from pathlib import Path
 
+from rich import print
+
 from .system import WindowsSystem, get_system
 
-_PID_FILENAME = "nfs_watcher.pid"
 _WATCHER_IMAGES = ("python.exe", "pythonw.exe", "accli.exe", "accli-gui-windows.exe")
 
 
@@ -19,7 +20,8 @@ def _watcher_script() -> Path:
 def start_nfs_watcher(mount_point: str, interval: int) -> None:
     """Start the watcher in the user session, detached from this console."""
     system = get_system()
-    if system.event_exists(_stop_event_name(mount_point)):
+    stop_event, pid_file = _names(system, mount_point, system.is_admin())
+    if system.event_exists(stop_event):
         return  # one already runs for this drive; a second would exit on its mutex and leave a stale PID file
     python = Path(sys.executable)
     pythonw = python.parent / "pythonw.exe"
@@ -27,7 +29,6 @@ def start_nfs_watcher(mount_point: str, interval: int) -> None:
     pid = system.spawn_detached([executable, str(_watcher_script()), str(mount_point), str(interval)])
     if pid is None:
         return
-    pid_file = system.user_state_dir() / _PID_FILENAME
     try:
         pid_file.parent.mkdir(parents=True, exist_ok=True)
         pid_file.write_text(str(pid), encoding="utf-8")
@@ -38,8 +39,13 @@ def start_nfs_watcher(mount_point: str, interval: int) -> None:
 def stop_nfs_watcher(mount_point: str) -> None:
     """Ask the watcher to exit (named event), then end it by PID if it is still the watcher."""
     system = get_system()
-    _signal_stop_event(system, mount_point)
-    pid_file = system.user_state_dir() / _PID_FILENAME
+    admin = system.is_admin()
+    stop_event, pid_file = _names(system, mount_point, admin)
+    if not admin and system.event_exists(_names(system, mount_point, admin=True)[0]):
+        print("[yellow]A drive watcher started from an administrator console still runs; "
+              "'accli mount stop' from an administrator console ends it.[/yellow]")
+    if system.signal_event(stop_event):
+        system.sleep(0.1)
     if not pid_file.is_file():
         return
     try:
@@ -52,11 +58,11 @@ def stop_nfs_watcher(mount_point: str) -> None:
     pid_file.unlink(missing_ok=True)
 
 
-def _stop_event_name(mount_point: str) -> str:
+def _names(system: WindowsSystem, mount_point: str, admin: bool) -> tuple[str, Path]:
+    """
+    The watcher's stop event and PID file. An elevated watcher has its own: a normal session can
+    neither open nor stop its objects (keep in step with nfs_watcher.get_sync_names).
+    """
     drive = Path(mount_point).drive.upper().rstrip(":")
-    return f"Local\\accli_watcher_{drive or 'DEFAULT'}_stop"
-
-
-def _signal_stop_event(system: WindowsSystem, mount_point: str) -> None:
-    if system.signal_event(_stop_event_name(mount_point)):
-        system.sleep(0.1)
+    suffix = "_admin" if admin else ""
+    return f"Local\\accli_watcher_{drive or 'DEFAULT'}{suffix}_stop", system.user_state_dir() / f"nfs_watcher{suffix}.pid"

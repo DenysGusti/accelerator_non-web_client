@@ -40,7 +40,7 @@ from .constants import (
 from .ledger import MountOptions, MountRecord
 from .parsing import LEGACY_LOOPBACK_HOSTS, drive_spec, loopback_host_for, normalize_drive_letter, unc_share
 from .setup import load_windows_mount_config, print_log_tail, print_windows_mount_logs, stage_windows_mount_binaries
-from .state import DriveInspector, DriveState
+from .state import DriveInspector, DriveState, drive_state, observe_drive
 from .system import CommandResult, WindowsSystem, get_system, powershell_command, ps_quote, start_process_arguments
 from .watcher import start_nfs_watcher, stop_nfs_watcher
 
@@ -100,9 +100,9 @@ def ensure_nfs_daemon_stable(timeout: float, host: str) -> bool:
     return wait_for_nfs_portmapper(host, NFS_PORTMAPPER_PORT, timeout)
 
 
-def wait_for_nfs_umount_idle(max_polls: int = 10, poll_interval: float = 0.5) -> None:
+def wait_for_nfs_umount_idle(system: WindowsSystem, max_polls: int = 10, poll_interval: float = 0.5) -> None:
     """Wait until the ``accli-umount-nfs`` task is idle and the NfsClnt service runs again."""
-    get_system().wait_task_idle(UMOUNT_TASK, max_polls * poll_interval, require_running_service="NfsClnt")
+    system.wait_task_idle(UMOUNT_TASK, max_polls * poll_interval, require_running_service="NfsClnt")
 
 
 # ---------------------------------------------------------------- drive mapping
@@ -123,14 +123,15 @@ def probe_mounted_windows_drive(
     empty_ok = 0
     last_err = "drive path not visible in user session"
     deadline = system.monotonic() + timeout_secs
+    root = Path(drive_root)
     for _ in range(max(1, int(timeout_secs / poll_interval))):
         try:
-            if not system.path_exists(drive_root):
+            if not system.path_exists(root):
                 empty_ok, last_err = 0, "drive path not visible in user session"
-            elif system.list_dir(drive_root):
+            elif system.list_dir(root):
                 return True, ""
             else:
-                system.stat(drive_root)
+                system.stat(root)
                 if is_nfs_daemon_running():
                     empty_ok += 1
                     last_err = "drive directory was empty"
@@ -197,7 +198,7 @@ def map_windows_network_drive(
         explorer.label_drive(system, drive_root, label, host=host, notify=False)
         cleanup.kill_stuck_nfs_tools(system)
         if use_scheduled_task:
-            wait_for_nfs_umount_idle(max_polls=10)
+            wait_for_nfs_umount_idle(system, max_polls=10)
 
         if not is_nfs_daemon_running():
             if not use_scheduled_task:
@@ -222,7 +223,7 @@ def map_windows_network_drive(
                 return False, last_err
             # Reset NfsClnt before the next attempt (needs the elevated umount task).
             if use_scheduled_task and system.run_task(UMOUNT_TASK):
-                wait_for_nfs_umount_idle(max_polls=16)
+                wait_for_nfs_umount_idle(system, max_polls=16)
         else:
             last_err = (res.stderr or res.stdout or "").strip()
             if "85" in last_err or "already in use" in last_err.lower():
@@ -294,7 +295,7 @@ def exit_if_already_mounted(options: MountOptions, mount_point: Path | None) -> 
     raise typer.Exit(0)
 
 
-def _letter_taken_from_our_daemon(system: WindowsSystem, letter: str) -> bool:
+def _letter_taken_from_our_daemon(system: WindowsSystem, letter: str, inspector: DriveInspector) -> bool:
     """
     This user's mount lost its letter to another drive (e.g. a login script's SMB share) while its
     daemon still runs. Needs proof on both sides: the daemon is the one this user's record started,
@@ -305,8 +306,8 @@ def _letter_taken_from_our_daemon(system: WindowsSystem, letter: str) -> bool:
         return False
     if record.daemon_pid is None or system.process_ids(DAEMON_IMAGE) != [record.daemon_pid]:
         return False
-    table = system.nfs_client_mounts()
-    return table is not None and letter not in table and DriveInspector(system).state(letter) is DriveState.FOREIGN
+    table = inspector.nfs_client_mounts
+    return table is not None and letter not in table and inspector.state(letter) is DriveState.FOREIGN
 
 
 def _drive_answers(system: WindowsSystem, record: MountRecord) -> bool:
@@ -338,7 +339,7 @@ def resolve_windows_start_mount_point(mount_point: Path | None, config_dir: Path
     if reclaimed:
         print(f"[cyan]Reclaimed drive letter(s) left by an earlier mount: [white]{', '.join(reclaimed)}[/white][/cyan]")
 
-    if requested is not None and DriveInspector(system).state(requested).is_available:
+    if requested is not None and drive_state(system, requested).is_available:
         drive = f"{requested}:"
     else:
         if requested is not None:
@@ -362,19 +363,20 @@ def _parse_drive_arg(mount_point: Path) -> str:
     return text[0].upper()
 
 
-def _finish_start(mount_point_abs: Path, options: MountOptions, launch: str, daemon_pid: int | None = None) -> None:
+def _finish_start(system: WindowsSystem, mount_point_abs: Path, options: MountOptions, launch: str, daemon_pid: int | None = None) -> None:
     drive = drive_spec(mount_point_abs)
     if daemon_pid is None:  # started by the task or through UAC: find it (its PID is visible, not openable)
-        running = get_system().process_ids(DAEMON_IMAGE)
+        running = system.process_ids(DAEMON_IMAGE)
         daemon_pid = running[0] if len(running) == 1 else None
     record = MountRecord(drive=drive, host=loopback_host_for(drive), launch=launch, daemon_pid=daemon_pid, **asdict(options))
-    ledger.save(get_system(), record)
+    ledger.save(system, record)
     start_nfs_watcher(drive, interval=30)
     print(f"[bold green][OK] NFS mount successfully mapped at [white]{drive}[/white]![/bold green]")
     print("[cyan]Use 'umount' or 'accli mount stop' to unmount the drive.[/cyan]")
 
 
 def _start_windows_mount_via_task(
+    system: WindowsSystem,
     *,
     options: MountOptions,
     mount_point_abs: Path,
@@ -385,7 +387,6 @@ def _start_windows_mount_via_task(
     config_dir: Path = PROGRAM_DATA_DIR,
 ) -> bool:
     """Start the daemon via the ``accli-mount-nfs`` task (no UAC). False means: fall back to UAC."""
-    system = get_system()
     host = loopback_host_for(mount_point_abs)
     print("[cyan]Triggering elevated NFS mount via Task Scheduler (no UAC prompt)...[/cyan]")
     try:
@@ -424,7 +425,7 @@ def _start_windows_mount_via_task(
 
     success, err_msg = map_windows_network_drive(mount_point_abs, 5, label=options.project_slug)
     if success:
-        _finish_start(mount_point_abs, options, launch="task")
+        _finish_start(system, mount_point_abs, options, launch="task")
         return True
 
     print(f"[bold red][ERROR] NFS daemon started, but failed to map drive {mount_point_abs} in user session.[/bold red]")
@@ -436,12 +437,11 @@ def _start_windows_mount_via_task(
     raise typer.Exit(1)
 
 
-def _start_windows_mount_as_admin(*, options: MountOptions, mount_point_abs: Path, args: Sequence[str], env: dict[str, str]) -> None:
+def _start_windows_mount_as_admin(system: WindowsSystem, *, options: MountOptions, mount_point_abs: Path, args: Sequence[str], env: dict[str, str]) -> None:
     """
     Already elevated: spawn hf-mount-nfs.exe directly and map the drive with mtype=soft ourselves
     (hf-mount's own mapping is mtype=hard, which can freeze Explorer on a stalled RPC).
     """
-    system = get_system()
     host = loopback_host_for(mount_point_abs)
     drive_root = drive_spec(mount_point_abs) + "\\"
     system.configure_nfs_drive_cache(normalize_drive_letter(mount_point_abs))
@@ -467,7 +467,7 @@ def _start_windows_mount_as_admin(*, options: MountOptions, mount_point_abs: Pat
 
     success, err_msg = map_windows_network_drive(mount_point_abs, 5, label=options.project_slug, use_scheduled_task=False)
     if success:
-        _finish_start(mount_point_abs, options, launch="admin", daemon_pid=process.pid)
+        _finish_start(system, mount_point_abs, options, launch="admin", daemon_pid=process.pid)
         return
 
     process.terminate()
@@ -487,6 +487,7 @@ def _uac_daemon_command(hf_mount_bin: Path, args: Sequence[str], env: dict[str, 
 
 
 def _start_windows_mount_via_uac(
+    system: WindowsSystem,
     *,
     options: MountOptions,
     mount_point_abs: Path,
@@ -496,7 +497,6 @@ def _start_windows_mount_via_uac(
     config_dir: Path = PROGRAM_DATA_DIR,
 ) -> None:
     """No task and not elevated: start the daemon through a UAC prompt."""
-    system = get_system()
     host = loopback_host_for(mount_point_abs)
     print("[yellow]Notice: Task Scheduler gateway is not active. Falling back to dynamic UAC elevation...[/yellow]")
     print("[italic]A UAC administrator elevation prompt will appear shortly...[/italic]")
@@ -517,7 +517,7 @@ def _start_windows_mount_via_uac(
 
     success, err_msg = map_windows_network_drive(mount_point_abs, 5, label=options.project_slug, use_scheduled_task=False)
     if success:
-        _finish_start(mount_point_abs, options, launch="uac")
+        _finish_start(system, mount_point_abs, options, launch="uac")
         return
 
     print(f"[bold red][ERROR] NFS daemon spawned elevated, but failed to map drive {mount_point_abs} in user session.[/bold red]")
@@ -561,6 +561,7 @@ def start_windows_mount(
     admin = system.is_admin()
     if not admin and system.task_exists(MOUNT_TASK):
         if _start_windows_mount_via_task(
+            system,
             options=options,
             mount_point_abs=mount_point_abs,
             token=token,
@@ -572,9 +573,10 @@ def start_windows_mount(
             return
     try:
         if admin:
-            _start_windows_mount_as_admin(options=options, mount_point_abs=mount_point_abs, args=args, env=env)
+            _start_windows_mount_as_admin(system, options=options, mount_point_abs=mount_point_abs, args=args, env=env)
         else:
             _start_windows_mount_via_uac(
+                system,
                 options=options,
                 mount_point_abs=mount_point_abs,
                 hf_mount_bin=hf_mount_bin,
@@ -602,7 +604,8 @@ def resolve_windows_stop_mount_point(mount_point: Path | None, config_dir: Path 
 
     # `net use <letter> /delete` would disconnect whatever the letter is, e.g. the user's SMB home drive.
     # Only this user's own mount may be stopped then, and only its daemon is ended.
-    if DriveInspector(system).state(requested) is DriveState.FOREIGN and not _letter_taken_from_our_daemon(system, requested):
+    inspector = DriveInspector(system)
+    if inspector.state(requested) is DriveState.FOREIGN and not _letter_taken_from_our_daemon(system, requested, inspector):
         print(f"[bold red]ERROR: Drive '{requested}:' is not an Accelerator mount; leaving it untouched.[/bold red]")
         if active and active != requested:
             print(f"[yellow]The active mount is at '{active}:': accli mount stop {active}:[/yellow]")
@@ -659,7 +662,7 @@ def _revive_daemon_for_unmount(system: WindowsSystem, drive: str, default_host: 
     """
     if cleanup.reclaim_if_orphaned(system, drive):
         return
-    obs = DriveInspector(system).observe(drive)
+    obs = observe_drive(system, drive)
     host = obs.host or default_host
     if system.run_task(MOUNT_TASK):
         wait_for_nfs_portmapper(host, NFS_PORTMAPPER_PORT, 5.0)
@@ -675,7 +678,7 @@ def _terminate_daemon(system: WindowsSystem, mount_point_abs: Path, drive: str, 
                 break
         cleanup.kill_stuck_nfs_tools(system)
         system.wait_task_idle(MOUNT_TASK, 5.0)
-        wait_for_nfs_umount_idle(max_polls=16)
+        wait_for_nfs_umount_idle(system, max_polls=16)
         for _ in range(10):
             if not is_windows_drive_mapped(drive):
                 break
@@ -713,7 +716,7 @@ def stop_windows_mount(mount_point_abs: Path) -> None:
     # The letter may since have been taken by another drive (e.g. a login script's SMB share);
     # resolve_windows_stop_mount_point let it through only with proof that the daemon is ours.
     # Never unmap it: checking the proof again here could fail (e.g. mount.exe timing out).
-    taken_over = DriveInspector(system).state(drive) is DriveState.FOREIGN
+    taken_over = drive_state(system, drive) is DriveState.FOREIGN
 
     stop_nfs_watcher(drive)
     if taken_over:

@@ -13,7 +13,7 @@ from accli.windows_mount import cleanup, ledger
 from accli.windows_mount.constants import MOUNT_EXE, MOUNT_TASK, UMOUNT_TASK
 from accli.windows_mount.ledger import MountOptions, MountRecord
 from accli.windows_mount.parsing import loopback_host_for
-from accli.windows_mount.state import DriveInspector, DriveState
+from accli.windows_mount.state import DriveInspector, DriveState, drive_state
 
 from fake_windows import OTHER_SESSION, Drive, nfs_target
 from test_windows_mount_lifecycle import W_HOST, FakeWindowsTestCase
@@ -145,14 +145,14 @@ class TestPartialFailures(FakeWindowsTestCase):
         self.win.drives["W"] = Drive(targets=[SMB_H, nfs_target("W", "127.0.0.1")])
         self.assertEqual(cleanup.reclaim_all_orphaned(self.win), ["W:"])
         self.assertEqual(self.win.drives["W"].targets, [SMB_H])
-        self.assertIs(DriveInspector(self.win).state("W"), DriveState.FOREIGN)
+        self.assertIs(drive_state(self.win, "W"), DriveState.FOREIGN)
         self.assertEqual(windows_mount.find_available_windows_drive("W"), "X:")
 
     def test_failed_symlink_removal_is_not_reported_as_reclaimed(self):
         self.win.add_nfs_drive("W", "127.0.0.1", tracked=False)
         self.win.remove_dos_device = lambda letter, target: False
         self.assertEqual(cleanup.reclaim_all_orphaned(self.win), [])
-        self.assertIs(DriveInspector(self.win).state("W"), DriveState.ORPHANED)
+        self.assertIs(drive_state(self.win, "W"), DriveState.ORPHANED)
 
     def test_hanging_mount_exe_is_reported_and_its_tools_killed(self):
         self.win.start_daemon()
@@ -360,6 +360,32 @@ class TestLedger(FakeWindowsTestCase):
 class TestWatcher(FakeWindowsTestCase):
     def pid_file(self) -> Path:
         return self.win.user_state_dir() / "nfs_watcher.pid"
+
+    def test_an_elevated_watcher_neither_blocks_nor_is_mistaken_for_the_users(self):
+        # A normal session can neither open nor stop an elevated watcher, which also cannot
+        # refresh the user's Explorer: each elevation level runs and stops its own.
+        self.win.live_events.add("Local\\accli_watcher_W_admin_stop")
+        admin_pid_file = self.win.user_state_dir() / "nfs_watcher_admin.pid"
+        admin_pid_file.parent.mkdir(parents=True, exist_ok=True)
+        admin_pid_file.write_text("555", encoding="utf-8")
+        self.win.processes[555] = "pythonw.exe"
+
+        windows_mount.start_nfs_watcher("W:", interval=30)
+        self.assertTrue(self.pid_file().is_file(), "the user's own watcher is started")
+        windows_mount.stop_nfs_watcher("W:")
+        self.assertIn(("signal_event", "Local\\accli_watcher_W_stop"), self.win.events)
+        self.assertNotIn(("signal_event", "Local\\accli_watcher_W_admin_stop"), self.win.events)
+        self.assertEqual((admin_pid_file.read_text(encoding="utf-8"), self.win.terminated_pids), ("555", []))
+        self.assertIn("administrator console", self.output.getvalue(), "the leftover is reported")
+
+    def test_an_elevated_session_uses_the_elevated_names(self):
+        self.win.admin = True
+        windows_mount.start_nfs_watcher("W:", interval=30)
+        self.assertTrue((self.win.user_state_dir() / "nfs_watcher_admin.pid").is_file())
+        self.assertFalse(self.pid_file().exists())
+        windows_mount.stop_nfs_watcher("W:")
+        self.assertIn(("signal_event", "Local\\accli_watcher_W_admin_stop"), self.win.events)
+        self.assertNotIn("administrator console", self.output.getvalue())
 
     def test_start_records_the_pid_and_stop_ends_only_a_python_watcher(self):
         windows_mount.start_nfs_watcher("W:", interval=30)

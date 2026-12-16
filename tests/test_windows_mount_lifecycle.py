@@ -299,6 +299,7 @@ class TestElevatedAndUacStart(FakeWindowsTestCase):
 
     def test_uac_command_escapes_paths_and_passes_cache_env(self):
         windows_mount.lifecycle._start_windows_mount_via_uac(
+            self.win,
             options=windows_mount.MountOptions("demo"),
             mount_point_abs=Path("W:"),
             hf_mount_bin=Path("C:/Users/o'reilly/.accli/bin/hf-mount-nfs.exe"),

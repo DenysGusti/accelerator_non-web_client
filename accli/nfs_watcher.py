@@ -40,17 +40,21 @@ def log(msg: str):
     try:
         log_file = Path.home() / ".accli" / "nfs_watcher.log"
         log_file.parent.mkdir(parents=True, exist_ok=True)
-        with open(log_file, "a", encoding="utf-8") as f:
+        with log_file.open("a", encoding="utf-8") as f:
             f.write(line + "\n")
     except Exception:
         pass
 
 
-def get_sync_names(mount_point: str):
-    """Returns unique Named Mutex and Event names based on mount drive."""
+def get_sync_names(mount_point: str) -> tuple[str, str, Path]:
+    """
+    This drive's mutex, stop event and PID file. An elevated watcher has its own: a normal session
+    can neither open nor stop its objects (keep in step with windows_mount/watcher.py).
+    """
     drive = Path(mount_point).drive.upper().rstrip(":")
-    tag = drive if drive else "DEFAULT"
-    return f"Local\\accli_watcher_{tag}_mutex", f"Local\\accli_watcher_{tag}_stop"
+    suffix = "_admin" if ctypes.WinDLL("shell32").IsUserAnAdmin() else ""
+    tag = (drive or "DEFAULT") + suffix
+    return f"Local\\accli_watcher_{tag}_mutex", f"Local\\accli_watcher_{tag}_stop", Path.home() / ".accli" / f"nfs_watcher{suffix}.pid"
 
 
 def get_open_explorer_paths(script_path: Path, mount_point: str) -> list[str]:
@@ -167,12 +171,12 @@ def run_watcher(mount_point: str, interval: float):
     script_path = Path(__file__).parent / "refresh_explorer.ps1"
     interval_ms = max(500, int(interval * 1000))
 
-    mutex_name, stop_event_name = get_sync_names(mount_point)
+    mutex_name, stop_event_name, pid_file = get_sync_names(mount_point)
 
     # 1. Single-instance protection via Named Mutex
     ctypes.set_last_error(0)
     mutex = kernel32.CreateMutexW(None, True, mutex_name)
-    # No handle: it exists but belongs to an elevated watcher (access denied).
+    # No handle: it exists but cannot be opened, so single-instance cannot be guaranteed.
     if not mutex or ctypes.get_last_error() == ERROR_ALREADY_EXISTS:
         log(f"Another watcher is already active for {drive_root} ({mutex_name}). Exiting.")
         sys.exit(0)
@@ -181,7 +185,6 @@ def run_watcher(mount_point: str, interval: float):
     stop_event = kernel32.CreateEventW(None, True, False, stop_event_name)
 
     # 3. Write user-scoped fallback PID file
-    pid_file = Path.home() / ".accli" / "nfs_watcher.pid"
     try:
         pid_file.parent.mkdir(parents=True, exist_ok=True)
         pid_file.write_text(str(os.getpid()), encoding="utf-8")

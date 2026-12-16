@@ -15,7 +15,7 @@ from rich import print
 
 from .. import internal_certs
 from .constants import MOUNT_TASK, PROGRAM_DATA_DIR
-from .system import get_system, powershell_command, start_process_arguments
+from .system import WindowsSystem, get_system, powershell_command, start_process_arguments
 
 _ACCLI_DIR = Path(__file__).resolve().parent.parent
 _AUDIT_TIMEOUT_SECS = 60
@@ -216,9 +216,9 @@ def _audit_script(cert_sha1: str) -> str:
     )
 
 
-def _audit(cert_sha1: str) -> dict[str, bool]:
+def _audit(system: WindowsSystem, cert_sha1: str) -> dict[str, bool]:
     audit = dict.fromkeys(("NFS", "REG", "ANON", "CACHE", "TASK", "CERT"), False)
-    result = get_system().run_powershell(_audit_script(cert_sha1), timeout=_AUDIT_TIMEOUT_SECS)
+    result = system.run_powershell(_audit_script(cert_sha1), timeout=_AUDIT_TIMEOUT_SECS)
     if result is None or result.returncode != 0:
         print("[yellow]Warning: Could not audit current Windows NFS settings.[/yellow]")
         return audit
@@ -243,7 +243,8 @@ def enable_windows_nfs_features(
         raise typer.Exit(1)
 
     print("[cyan]Auditing Windows Client for NFS system configuration...[/cyan]")
-    audit = _audit(storage_cert.sha1)
+    system = get_system()
+    audit = _audit(system, storage_cert.sha1)
     nfs_ok = audit["NFS"]
     reg_ok = audit["REG"] and audit["ANON"] and audit["CACHE"]
     task_ok = audit["TASK"]
@@ -302,7 +303,7 @@ def enable_windows_nfs_features(
         elevate_cmd = powershell_command(
             f"Start-Process powershell.exe -ArgumentList {start_process_arguments(setup_args)} -Verb RunAs -Wait"
         )
-        result = get_system().run_waiting_for_person(elevate_cmd)
+        result = system.run_waiting_for_person(elevate_cmd)
         if result.returncode != 0:
             print("[bold red][ERROR] Administrative configuration failed or UAC prompt was denied.[/bold red]")
             if result.stderr:

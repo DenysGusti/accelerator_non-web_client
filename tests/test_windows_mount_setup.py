@@ -92,11 +92,11 @@ class TestSetupHelpers(unittest.TestCase):
                 returncode=0, stdout="NFS:True;REG:True;ANON:False;CACHE:True;TASK:True;CERT:False\r\n"
             )):
                 self.assertEqual(
-                    setup._audit("abc"),
+                    setup._audit(win, "abc"),
                     {"NFS": True, "REG": True, "ANON": False, "CACHE": True, "TASK": True, "CERT": False},
                 )
             with mock.patch.object(win, "run_powershell", return_value=None), contextlib.redirect_stdout(io.StringIO()):
-                self.assertFalse(any(setup._audit("abc").values()))
+                self.assertFalse(any(setup._audit(win, "abc").values()))
 
 
 class TestLogsAndConfig(unittest.TestCase):

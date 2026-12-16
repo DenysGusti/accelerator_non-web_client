@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Iterable
 
 from .parsing import is_loopback_nfs_host, mountpoints2_host, mountpoints2_subkeys, normalize_drive_letter
@@ -41,7 +42,7 @@ def label_drive(system: WindowsSystem, drive_root: str, label: str = "", host: s
         system.set_mountpoints2_label(subkey, text)
     if not notify:
         return
-    if system.path_exists(drive_root):
+    if system.path_exists(Path(drive_root)):
         system.run_powershell(
             "$sh = New-Object -ComObject Shell.Application; "
             f"$ns = $sh.NameSpace({ps_quote(drive_root)}); "

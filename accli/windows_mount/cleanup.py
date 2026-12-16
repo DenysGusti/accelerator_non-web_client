@@ -4,7 +4,7 @@ from __future__ import annotations
 
 
 from . import explorer
-from .state import DriveInspector, DriveObservation, DriveState
+from .state import DriveInspector, DriveObservation, DriveState, observe_drive
 from .system import WindowsSystem
 
 
@@ -54,10 +54,10 @@ def forget_persistent_mapping(system: WindowsSystem, drive: str) -> None:
     logon): cancel the connection with profile update, and delete the key if Windows kept it.
     Entries that are not accli's are left alone.
     """
-    obs = DriveInspector(system).observe(drive)
+    obs = observe_drive(system, drive)
     if not obs.persistent_is_accli:
         return
     system.cancel_network_connection(obs.letter)
-    after = DriveInspector(system).observe(drive)
+    after = observe_drive(system, drive)  # read again: the cancel may have removed it
     if not after.present and after.persistent_is_accli:
         system.delete_persistent_mapping(obs.letter)
