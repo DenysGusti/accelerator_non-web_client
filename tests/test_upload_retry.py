@@ -189,7 +189,8 @@ def test_copy_survives_a_server_restart(folder, tmp_path, clock):
     result, uploads, registrations = _copy(folder, tmp_path, upload_failures=2, register_responses=[502, 200])
     assert result.exit_code == 0, result.output
     assert "Upload completed successfully" in result.output
-    assert "Retrying in 15 s" in result.output
+    assert "attempt 1 failed" in result.output
+    assert clock["waits"][0] == 15
     # Two failed uploads, then upload + registration answered 502, then both succeeded.
     assert uploads["attempts"] == 4
     assert len(registrations) == 2 and registrations[0] == registrations[1]
