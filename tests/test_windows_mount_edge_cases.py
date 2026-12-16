@@ -376,6 +376,19 @@ class TestWatcher(FakeWindowsTestCase):
         self.assertNotIn("spawn_detached", [e[0] for e in self.win.events])
         self.assertNotIn("does not refresh", self.output.getvalue(), "no false warning")
 
+    def test_a_start_right_after_a_stop_gets_a_new_watcher(self):
+        # The stop event lives until the old watcher has exited; stop waits for that.
+        windows_mount.start_nfs_watcher("W:", interval=30)
+        event = "Local\\accli_watcher_W_stop"
+        self.win.live_events.add(event)
+        exits_after = iter([True, True, False])  # still exiting for two polls
+        with mock.patch.object(self.win, "signal_event", return_value=True), \
+                mock.patch.object(self.win, "event_exists", side_effect=lambda name: name == event and next(exits_after, False)):
+            windows_mount.stop_nfs_watcher("W:")
+            spawned = len([e for e in self.win.events if e[0] == "spawn_detached"])
+            windows_mount.start_nfs_watcher("W:", interval=30)
+        self.assertEqual(len([e for e in self.win.events if e[0] == "spawn_detached"]), spawned + 1)
+
     def test_an_elevated_stop_also_ends_the_users_watcher(self):
         # Access is one-way: an elevated session can open and end the normal watcher.
         windows_mount.start_nfs_watcher("W:", interval=30)

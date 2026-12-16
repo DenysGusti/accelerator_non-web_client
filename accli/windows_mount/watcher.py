@@ -49,16 +49,24 @@ def stop_nfs_watcher(mount_point: str) -> None:
     system = get_system()
     stop_event, pid_file = _names(system, mount_point)
     if system.signal_event(stop_event):
-        system.sleep(0.1)
+        _wait_until_gone(system, stop_event)
     elif not system.is_admin() and system.event_exists(stop_event):
         # Older versions also started watchers from elevated sessions; only an elevated session reaches those.
         print("[yellow]A drive watcher started from an administrator console still runs; "
               "'accli mount stop' from an administrator console ends it.[/yellow]")
     pid = _recorded_pid(pid_file)
     # The PID may have been reused since the watcher started: only end a Python/accli process.
-    if pid and pid != os.getpid() and system.process_image(pid) in _WATCHER_IMAGES:
-        system.terminate_process(pid)
+    if pid and pid != os.getpid() and system.process_image(pid) in _WATCHER_IMAGES and system.terminate_process(pid):
+        _wait_until_gone(system, stop_event)
     pid_file.unlink(missing_ok=True)
+
+
+def _wait_until_gone(system: WindowsSystem, stop_event: str, timeout: float = 2.0) -> None:
+    """The event lives until the watcher exits; a start right after a stop must not find it and skip."""
+    for _ in range(int(timeout / 0.1)):
+        if not system.event_exists(stop_event):
+            return
+        system.sleep(0.1)
 
 
 def _recorded_pid(pid_file: Path) -> int | None:
