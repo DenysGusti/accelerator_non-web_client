@@ -13,7 +13,7 @@ import json
 import re
 from pathlib import Path
 from dataclasses import asdict, dataclass
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Sequence
 
 import typer
 from rich import print
@@ -112,7 +112,7 @@ def probe_mounted_windows_drive(
     drive_root: str,
     timeout_secs: float = NFS_DRIVE_PROBE_TIMEOUT_SECS,
     poll_interval: float = 0.5,
-) -> Tuple[bool, str]:
+) -> tuple[bool, str]:
     """
     Check that a freshly mapped drive answers in the user session. A non-empty root passes at once;
     an empty root (empty project) passes after NFS_EMPTY_DRIVE_CONFIRM_PROBES clean probes while the
@@ -148,7 +148,7 @@ def probe_mounted_windows_drive(
     return False, last_err
 
 
-def _mount_command(host: str, drive: str) -> List[str]:
+def _mount_command(host: str, drive: str) -> list[str]:
     return [
         MOUNT_EXE,
         "-o", "mtype=soft",
@@ -178,7 +178,7 @@ def map_windows_network_drive(
     max_attempts: int,
     label: str = "",
     use_scheduled_task: bool = True,
-) -> Tuple[bool, str]:
+) -> tuple[bool, str]:
     """
     Map ``\\\\<loopback host>\\!`` to the drive letter with a soft mount, retrying up to
     ``max_attempts`` times. Without the scheduled task (elevated or UAC start) the daemon cannot be
@@ -243,7 +243,7 @@ def map_windows_network_drive(
 # ---------------------------------------------------------------- start
 
 
-def find_available_windows_drive(preferred: str) -> Optional[str]:
+def find_available_windows_drive(preferred: str) -> str | None:
     """``preferred`` if a new mount may use it, else X, Y, Z, then V down to D; None if all are taken."""
     inspector = DriveInspector(get_system())
     order = [preferred.upper(), "X", "Y", "Z"] + [chr(c) for c in range(ord("V"), ord("D") - 1, -1)]
@@ -252,12 +252,12 @@ def find_available_windows_drive(preferred: str) -> Optional[str]:
 
 @dataclass(frozen=True)
 class ActiveMount:
-    letter: Optional[str]
+    letter: str | None
     """None when an older version mounted at a folder."""
-    project: Optional[str]
+    project: str | None
 
 
-def active_mount(system: WindowsSystem, config_dir: Path = PROGRAM_DATA_DIR) -> Optional[ActiveMount]:
+def active_mount(system: WindowsSystem, config_dir: Path = PROGRAM_DATA_DIR) -> ActiveMount | None:
     """This user's mount (ledger), else the task's config, which is all older versions wrote."""
     record = ledger.load(system)
     if record is not None:
@@ -268,7 +268,7 @@ def active_mount(system: WindowsSystem, config_dir: Path = PROGRAM_DATA_DIR) -> 
     return None
 
 
-def exit_if_already_mounted(options: MountOptions, mount_point: Optional[Path]) -> None:
+def exit_if_already_mounted(options: MountOptions, mount_point: Path | None) -> None:
     """
     ``accli mount start`` for the mount that is running is a no-op: exit 0, before any network or
     download step could fail it. Only this user's record counts, with equal options, and only while
@@ -321,7 +321,7 @@ def _drive_answers(system: WindowsSystem, record: MountRecord) -> bool:
     )
 
 
-def resolve_windows_start_mount_point(mount_point: Optional[Path], config_dir: Path = PROGRAM_DATA_DIR) -> Path:
+def resolve_windows_start_mount_point(mount_point: Path | None, config_dir: Path = PROGRAM_DATA_DIR) -> Path:
     """Refuse a second daemon, reclaim letters left by earlier mounts, and pick the drive letter."""
     system = get_system()
     requested = _parse_drive_arg(mount_point) if mount_point is not None else None
@@ -362,7 +362,7 @@ def _parse_drive_arg(mount_point: Path) -> str:
     return text[0].upper()
 
 
-def _finish_start(mount_point_abs: Path, options: MountOptions, launch: str, daemon_pid: Optional[int] = None) -> None:
+def _finish_start(mount_point_abs: Path, options: MountOptions, launch: str, daemon_pid: int | None = None) -> None:
     drive = drive_spec(mount_point_abs)
     if daemon_pid is None:  # started by the task or through UAC: find it (its PID is visible, not openable)
         running = get_system().process_ids(DAEMON_IMAGE)
@@ -436,7 +436,7 @@ def _start_windows_mount_via_task(
     raise typer.Exit(1)
 
 
-def _start_windows_mount_as_admin(*, options: MountOptions, mount_point_abs: Path, args: Sequence[str], env: Dict[str, str]) -> None:
+def _start_windows_mount_as_admin(*, options: MountOptions, mount_point_abs: Path, args: Sequence[str], env: dict[str, str]) -> None:
     """
     Already elevated: spawn hf-mount-nfs.exe directly and map the drive with mtype=soft ourselves
     (hf-mount's own mapping is mtype=hard, which can freeze Explorer on a stalled RPC).
@@ -478,7 +478,7 @@ def _start_windows_mount_as_admin(*, options: MountOptions, mount_point_abs: Pat
     raise typer.Exit(1)
 
 
-def _uac_daemon_command(hf_mount_bin: Path, args: Sequence[str], env: Dict[str, str]) -> List[str]:
+def _uac_daemon_command(hf_mount_bin: Path, args: Sequence[str], env: dict[str, str]) -> list[str]:
     env_setup = "".join(f"$env:{key}={ps_quote(env[key])}; " for key in _UAC_ENV_KEYS if key in env)
     env_setup += "$env:HF_MOUNT_SKIP_AUTO_MOUNT='1'; "
     arg_list = ", ".join(ps_quote(a) for a in args[1:])
@@ -491,7 +491,7 @@ def _start_windows_mount_via_uac(
     mount_point_abs: Path,
     hf_mount_bin: Path,
     args: Sequence[str],
-    env: Dict[str, str],
+    env: dict[str, str],
     config_dir: Path = PROGRAM_DATA_DIR,
 ) -> None:
     """No task and not elevated: start the daemon through a UAC prompt."""
@@ -528,39 +528,34 @@ def _start_windows_mount_via_uac(
 
 def start_windows_mount(
     *,
-    project_slug: str,
+    options: MountOptions,
     mount_point_abs: Path,
-    mode: str,
-    overlay: bool,
-    read_only: bool,
-    server_url: str,
     token: str,
     db_path: str,
     cache_base: Path,
     server_xet_cache_dir: Path,
     hf_mount_bin: Path,
-    env: Dict[str, str],
+    env: dict[str, str],
     config_dir: Path = PROGRAM_DATA_DIR,
 ) -> None:
     """Start the daemon (task, elevated spawn, or UAC) and map the drive in the user session."""
     args = [
         str(hf_mount_bin),
         "--token-file", db_path,
-        "--hub-endpoint", server_url,
+        "--hub-endpoint", options.server_url,
         "--cache-dir", str(cache_base / "hf-mount"),
         "--uid", "0",
         "--gid", "0",
-        mode,
-        project_slug,
+        options.mode,
+        options.project_slug,
         str(mount_point_abs),
     ]
-    if overlay:
+    if options.overlay:
         args.append("--overlay")
-    if read_only:
+    if options.read_only:
         args.append("--read-only")
 
-    options = MountOptions(project_slug, server_url, mode, read_only, overlay)
-    print(f"[bold cyan]Starting Windows NFS mount for project '[white]{project_slug}[/white]' at '[white]{mount_point_abs}[/white]' in background...[/bold cyan]")
+    print(f"[bold cyan]Starting Windows NFS mount for project '[white]{options.project_slug}[/white]' at '[white]{mount_point_abs}[/white]' in background...[/bold cyan]")
     system = get_system()
     admin = system.is_admin()
     if not admin and system.task_exists(MOUNT_TASK):
@@ -594,7 +589,7 @@ def start_windows_mount(
 # ---------------------------------------------------------------- stop
 
 
-def resolve_windows_stop_mount_point(mount_point: Optional[Path], config_dir: Path = PROGRAM_DATA_DIR) -> Path:
+def resolve_windows_stop_mount_point(mount_point: Path | None, config_dir: Path = PROGRAM_DATA_DIR) -> Path:
     """The drive to unmount: the argument, else this user's last mount, else the task config, else W:."""
     system = get_system()
     active = (active_mount(system, config_dir) or ActiveMount(None, None)).letter
@@ -610,6 +605,11 @@ def resolve_windows_stop_mount_point(mount_point: Optional[Path], config_dir: Pa
         print(f"[bold red]ERROR: Drive '{requested}:' is not an Accelerator mount; leaving it untouched.[/bold red]")
         if active and active != requested:
             print(f"[yellow]The active mount is at '{active}:': accli mount stop {active}:[/yellow]")
+        elif active == requested and is_nfs_daemon_running():
+            print(
+                f"[yellow]If your mount lost '{requested}:' to this drive, end its daemon without touching the drive: "
+                f"schtasks /run /tn {UMOUNT_TASK} (this ends every Accelerator mount on this PC).[/yellow]"
+            )
         raise typer.Exit(1)
     # Stopping kills the single daemon: refuse another letter unless it is itself an active drive.
     if active and requested != active and requested not in system.logical_drives() and is_nfs_daemon_running():
@@ -621,7 +621,7 @@ def resolve_windows_stop_mount_point(mount_point: Optional[Path], config_dir: Pa
 
 def _unmap_in_user_session(
     system: WindowsSystem, drive: str, hosts: Sequence[str]
-) -> Tuple[Optional[CommandResult], bool]:
+) -> tuple[CommandResult | None, bool]:
     """
     Remove the drive and the loopback UNC connections in the user's session. Every call has a hard
     timeout; if one expires while the daemon still runs, NfsRdr is wedged behind an unanswered RPC
@@ -664,7 +664,7 @@ def _revive_daemon_for_unmount(system: WindowsSystem, drive: str, default_host: 
         wait_for_nfs_portmapper(host, NFS_PORTMAPPER_PORT, 5.0)
 
 
-def _terminate_daemon(system: WindowsSystem, mount_point_abs: Path, drive: str, admin: bool, record: Optional[MountRecord]) -> None:
+def _terminate_daemon(system: WindowsSystem, mount_point_abs: Path, drive: str, admin: bool, record: MountRecord | None) -> None:
     if not admin and system.task_exists(UMOUNT_TASK):
         print("[cyan]Triggering elevated NFS daemon termination via Task Scheduler...[/cyan]")
         system.run_task(UMOUNT_TASK)
@@ -709,8 +709,10 @@ def stop_windows_mount(mount_point_abs: Path) -> None:
     host = loopback_host_for(drive)
     hosts = (host, *LEGACY_LOOPBACK_HOSTS)
 
-    # The letter may since have been taken by another drive (e.g. a login script's SMB share).
-    taken_over = _letter_taken_from_our_daemon(system, normalize_drive_letter(drive))
+    # The letter may since have been taken by another drive (e.g. a login script's SMB share);
+    # resolve_windows_stop_mount_point let it through only with proof that the daemon is ours.
+    # Never unmap it: checking the proof again here could fail (e.g. mount.exe timing out).
+    taken_over = DriveInspector(system).state(drive) is DriveState.FOREIGN
 
     stop_nfs_watcher(drive)
     if taken_over:
@@ -737,7 +739,7 @@ def stop_windows_mount(mount_point_abs: Path) -> None:
     _report_stop(system, drive, res, keep_letter=taken_over)
 
 
-def _report_stop(system: WindowsSystem, drive: str, res: Optional[CommandResult], keep_letter: bool = False) -> None:
+def _report_stop(system: WindowsSystem, drive: str, res: CommandResult | None, keep_letter: bool = False) -> None:
     """Success means: the letter is gone (or, when it belongs to another drive now, the daemon is)
     and no accli entry is left in ``HKCU\\Network``."""
     letter = normalize_drive_letter(drive)

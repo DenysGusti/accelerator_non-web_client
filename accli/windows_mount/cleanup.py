@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from typing import List
 
 from . import explorer
 from .state import DriveInspector, DriveObservation, DriveState
@@ -35,7 +34,7 @@ def reclaim_if_orphaned(system: WindowsSystem, drive: str) -> bool:
     return inspector.classify(obs) is DriveState.ORPHANED and remove_orphaned_symlink(system, obs)
 
 
-def reclaim_all_orphaned(system: WindowsSystem) -> List[str]:
+def reclaim_all_orphaned(system: WindowsSystem) -> list[str]:
     """
     Remove every ORPHANED accli symlink (e.g. ``W:`` and ``X:`` left by sleep or a crash) so the
     next mount does not drift to another letter. Returns the reclaimed drives (``["W:"]``).

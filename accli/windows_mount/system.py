@@ -19,7 +19,7 @@ import subprocess
 import tempfile
 import time
 from pathlib import Path
-from typing import Dict, Iterator, List, Mapping, Optional, Sequence, Set
+from typing import Iterator, Mapping, Sequence
 
 from . import parsing
 from .constants import MOUNT_EXE, POWERSHELL_TIMEOUT_SECS, QUICK_COMMAND_TIMEOUT_SECS
@@ -38,6 +38,7 @@ _NFS_PERSISTENT_KEY = "Software\\Microsoft\\ClientForNFS\\CurrentVersion\\Persis
 _SERVICE_RUNNING = 4
 _TH32CS_SNAPPROCESS = 0x00000002
 _PROCESS_TERMINATE = 0x0001
+_ERROR_ACCESS_DENIED = 5
 
 
 def _creationflags(flags: int) -> int:
@@ -53,7 +54,7 @@ def decode_console_output(data: bytes) -> str:
         return data.decode("utf-8", errors="replace")
 
 
-def powershell_command(script: str) -> List[str]:
+def powershell_command(script: str) -> list[str]:
     return ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script]
 
 
@@ -66,7 +67,7 @@ def run_with_hard_timeout(
     cmd: Sequence[str],
     timeout: float,
     capture_output: bool = False,
-) -> Optional[subprocess.CompletedProcess]:
+) -> subprocess.CompletedProcess | None:
     """
     Run ``cmd`` and give up after ``timeout`` seconds without ever blocking in
     ``Popen.communicate()`` / ``Popen.__exit__()``, which hang on Windows when the child is stuck
@@ -144,13 +145,13 @@ class WindowsSystem:
 
     # ------------------------------------------------------------------ commands
 
-    def run(self, cmd: Sequence[str], timeout: float, capture: bool = False) -> Optional[subprocess.CompletedProcess]:
+    def run(self, cmd: Sequence[str], timeout: float, capture: bool = False) -> subprocess.CompletedProcess | None:
         """Run a command with a hard timeout (see :func:`run_with_hard_timeout`)."""
         return run_with_hard_timeout(cmd, timeout, capture_output=capture)
 
     def run_powershell(
         self, script: str, timeout: float = POWERSHELL_TIMEOUT_SECS, capture: bool = True
-    ) -> Optional[subprocess.CompletedProcess]:
+    ) -> subprocess.CompletedProcess | None:
         return self.run(powershell_command(script), timeout, capture=capture)
 
     def run_waiting_for_person(self, cmd: Sequence[str]) -> subprocess.CompletedProcess:
@@ -181,7 +182,7 @@ class WindowsSystem:
             if log_handle is not None:
                 log_handle.close()
 
-    def spawn_detached(self, args: Sequence[str]) -> Optional[int]:
+    def spawn_detached(self, args: Sequence[str]) -> int | None:
         """Start a background helper that outlives accli; returns its PID."""
         try:
             proc = subprocess.Popen(
@@ -198,7 +199,7 @@ class WindowsSystem:
 
     # ------------------------------------------------------------------ processes
 
-    def _process_table(self) -> Dict[int, str]:
+    def _process_table(self) -> dict[int, str]:
         """PID -> lower-case image name, from a Toolhelp snapshot (sees SYSTEM processes too)."""
         try:
             import ctypes
@@ -230,7 +231,7 @@ class WindowsSystem:
             snapshot = kernel32.CreateToolhelp32Snapshot(_TH32CS_SNAPPROCESS, 0)
             if not snapshot or snapshot == wintypes.HANDLE(-1).value:
                 return {}
-            table: Dict[int, str] = {}
+            table: dict[int, str] = {}
             try:
                 entry = PROCESSENTRY32W()
                 entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
@@ -244,14 +245,14 @@ class WindowsSystem:
         except Exception:
             return {}
 
-    def process_ids(self, image: str) -> List[int]:
+    def process_ids(self, image: str) -> list[int]:
         image = image.lower()
         return sorted(pid for pid, name in self._process_table().items() if name == image)
 
     def is_process_running(self, image: str) -> bool:
         return bool(self.process_ids(image))
 
-    def process_image(self, pid: int) -> Optional[str]:
+    def process_image(self, pid: int) -> str | None:
         return self._process_table().get(int(pid))
 
     def terminate_process(self, pid: int) -> bool:
@@ -281,7 +282,7 @@ class WindowsSystem:
 
     # ------------------------------------------------------------------ drives
 
-    def logical_drives(self) -> Set[str]:
+    def logical_drives(self) -> set[str]:
         """Letters in Win32 ``GetLogicalDrives()`` (active drives, including orphaned symlinks)."""
         try:
             import ctypes
@@ -291,7 +292,7 @@ class WindowsSystem:
             return set()
         return {chr(ord("A") + i) for i in range(26) if mask & (1 << i)}
 
-    def dos_device_targets(self, letter: str) -> List[str]:
+    def dos_device_targets(self, letter: str) -> list[str]:
         try:
             import ctypes
             from ctypes import wintypes
@@ -322,7 +323,7 @@ class WindowsSystem:
         except Exception:
             return False
 
-    def persistent_mapping(self, letter: str) -> Optional[PersistentMapping]:
+    def persistent_mapping(self, letter: str) -> PersistentMapping | None:
         """The ``HKCU\\Network\\<letter>`` entry, or None."""
         try:
             import winreg
@@ -364,9 +365,9 @@ class WindowsSystem:
             return False
 
     def nfs_client_installed(self) -> bool:
-        return os.path.isfile(MOUNT_EXE)
+        return Path(MOUNT_EXE).is_file()
 
-    def nfs_client_mounts(self) -> Optional[Set[str]]:
+    def nfs_client_mounts(self) -> set[str] | None:
         """
         Letters the Windows NFS client tracks (``mount.exe``), or None when unknown: not installed,
         timed out behind a wedged ``NfsRdr``, failed, or printed a table we do not recognize.
@@ -381,14 +382,14 @@ class WindowsSystem:
             return None
         return parsing.parse_nfs_client_mounts(result.stdout or "")
 
-    def nfs_client_table_text(self) -> Optional[str]:
+    def nfs_client_table_text(self) -> str | None:
         """``mount.exe`` output as printed, for ``accli mount status``."""
         result = self.run([MOUNT_EXE], timeout=QUICK_COMMAND_TIMEOUT_SECS, capture=True)
         if result is None or result.returncode != 0:
             return None
         return result.stdout
 
-    def logon_session_id(self) -> Optional[str]:
+    def logon_session_id(self) -> str | None:
         """
         The current token's logon session LUID (``TokenStatistics.AuthenticationId``) as 16 lower-case
         hex digits: the form redirectors embed in DOS device targets. None if it cannot be read.
@@ -445,9 +446,9 @@ class WindowsSystem:
             return None
 
     def path_exists(self, path: str) -> bool:
-        return os.path.exists(path)
+        return Path(path).exists()
 
-    def list_dir(self, path: str) -> List[str]:
+    def list_dir(self, path: str) -> list[str]:
         return os.listdir(path)
 
     def stat(self, path: str) -> os.stat_result:
@@ -455,7 +456,7 @@ class WindowsSystem:
 
     # ------------------------------------------------------------------ services & scheduled tasks
 
-    def service_running(self, name: str) -> Optional[bool]:
+    def service_running(self, name: str) -> bool | None:
         """True/False from ``QueryServiceStatus``; None if the service cannot be queried."""
         try:
             import ctypes
@@ -509,7 +510,7 @@ class WindowsSystem:
 
     @staticmethod
     @contextlib.contextmanager
-    def _open_service(advapi32, name: str, access: int) -> Iterator[Optional[int]]:
+    def _open_service(advapi32, name: str, access: int) -> Iterator[int | None]:
         scm = advapi32.OpenSCManagerW(None, None, 0x0001)  # SC_MANAGER_CONNECT
         if not scm:
             yield None
@@ -535,7 +536,7 @@ class WindowsSystem:
     def end_task(self, name: str) -> None:
         self.run(["schtasks", "/end", "/tn", name], timeout=QUICK_COMMAND_TIMEOUT_SECS)
 
-    def wait_task_idle(self, name: str, timeout: float, require_running_service: Optional[str] = None) -> bool:
+    def wait_task_idle(self, name: str, timeout: float, require_running_service: str | None = None) -> bool:
         """
         Wait in one PowerShell process until scheduled task ``name`` is not running (and, if given,
         ``require_running_service`` is running). Task and service states are compared as enums, so
@@ -595,11 +596,11 @@ class WindowsSystem:
         except Exception:
             pass
 
-    def mountpoints2_subkeys(self) -> List[str]:
+    def mountpoints2_subkeys(self) -> list[str]:
         try:
             import winreg
 
-            names: List[str] = []
+            names: list[str] = []
             with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _MOUNTPOINTS2_KEY, 0, winreg.KEY_READ) as base:
                 index = 0
                 while True:
@@ -728,13 +729,14 @@ class WindowsSystem:
             import ctypes
             from ctypes import wintypes
 
-            kernel32 = ctypes.WinDLL("kernel32")
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
             kernel32.OpenEventW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
             kernel32.OpenEventW.restype = wintypes.HANDLE
             kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
             handle = kernel32.OpenEventW(0x00100000, False, name)  # SYNCHRONIZE
             if not handle:
-                return False
+                # An elevated watcher's event exists but cannot be opened from a normal session.
+                return ctypes.get_last_error() == _ERROR_ACCESS_DENIED
             kernel32.CloseHandle(handle)
             return True
         except Exception:

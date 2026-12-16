@@ -1318,10 +1318,11 @@ def mount_start(
         raise typer.Exit(1)
 
     if sys_name == "Windows":
-        # Starting the running mount again succeeds before any step that needs the network.
-        windows_mount.exit_if_already_mounted(
-            windows_mount.MountOptions(project_slug, server_url, mode, read_only, overlay), mount_point
+        windows_options = windows_mount.MountOptions(
+            project_slug=project_slug, server_url=server_url, mode=mode, read_only=read_only, overlay=overlay
         )
+        # Starting the running mount again succeeds before any step that needs the network.
+        windows_mount.exit_if_already_mounted(windows_options, mount_point)
 
     # Validate project slug against backend before doing any heavy work
     print(f"[cyan]Validating project '{project_slug}'...[/cyan]")
@@ -1377,12 +1378,8 @@ def mount_start(
     if sys_name == "Windows":
         hf_mount_bin = _resolve_hf_mount_binary("hf-mount-nfs")
         windows_mount.start_windows_mount(
-            project_slug=project_slug,
+            options=windows_options,
             mount_point_abs=mount_point_abs,
-            mode=mode,
-            overlay=overlay,
-            read_only=read_only,
-            server_url=server_url,
             token=token,
             db_path=os.path.normpath(get_db_path()),
             cache_base=cache_base,

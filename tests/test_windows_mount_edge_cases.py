@@ -103,6 +103,19 @@ class TestStopNeverTouchesWhatIsNotOurs(FakeWindowsTestCase):
                         self.stop(drive)
                 self.assertIs(self.win.daemon, daemon, "the daemon is left running")
                 self.assertEqual(self.win.terminated_pids, [])
+                self.assertIn(f"schtasks /run /tn {UMOUNT_TASK}", " ".join(self.output.getvalue().split()), "a way out")
+
+    def test_a_taken_over_letter_is_never_unmapped_even_if_the_proof_is_lost_meanwhile(self):
+        self.start()
+        smb_w = SMB_H.replace(";H:", ";W:")
+        self.win.drives["W"] = Drive(targets=[smb_w])
+        self.win.nfs_mounts.discard("W")
+        mount_point = windows_mount.resolve_windows_stop_mount_point(None, config_dir=self.config_dir)
+        self.win.nfs_table_unknown = True  # e.g. mount.exe times out behind a wedged NfsRdr
+        windows_mount.stop_windows_mount(mount_point)
+        self.assertEqual(self.win.drives["W"].targets, [smb_w], "the SMB drive is left connected")
+        self.assertEqual([c for c in self.win.ran("net", "use") if c[2] == "W:"], [])
+        self.assertIsNone(self.win.daemon)
 
     def test_refusal_points_at_the_active_mount(self):
         self.start()
@@ -114,6 +127,19 @@ class TestStopNeverTouchesWhatIsNotOurs(FakeWindowsTestCase):
 
 
 class TestPartialFailures(FakeWindowsTestCase):
+    def test_inspector_queries_the_nfs_table_once(self):
+        # mount.exe can take seconds behind a wedged redirector; an unknown table (None) is cached too.
+        self.start()
+        self.win.drives["X"] = Drive(targets=[nfs_target("X", "127.1.2.3")])
+        for unknown in (False, True):
+            with self.subTest(table_unknown=unknown):
+                self.win.nfs_table_unknown = unknown
+                with mock.patch.object(self.win, "nfs_client_mounts", wraps=self.win.nfs_client_mounts) as query:
+                    inspector = DriveInspector(self.win)
+                    for letter in ("W", "X", "W", "X"):
+                        inspector.state(letter)
+                self.assertEqual(query.call_count, 1)
+
     def test_stacked_dos_definitions_lose_only_the_loopback_link(self):
         # DefineDosDevice can stack targets; removing ours re-exposes the one underneath.
         self.win.drives["W"] = Drive(targets=[SMB_H, nfs_target("W", "127.0.0.1")])
@@ -270,9 +296,13 @@ class TestStartIsIdempotent(FakeWindowsTestCase):
                 mock.patch.object(cli, "get_server_url", return_value="https://acc.example"), \
                 mock.patch.object(cli.windows_mount, "exit_if_already_mounted", side_effect=already_mounted) as check, \
                 mock.patch.object(cli, "validate_project_slug", side_effect=AssertionError("network")) as validate:
-            result = CliRunner().invoke(cli.app, ["mount", "start", "demo"])
-        self.assertEqual(result.exit_code, 0, result.output)
-        self.assertEqual(check.call_args.args[0], self.DEMO)
+            plain = CliRunner().invoke(cli.app, ["mount", "start", "demo"])
+            plain_options = check.call_args.args[0]
+            read_only = CliRunner().invoke(cli.app, ["mount", "start", "demo", "--read-only"])
+            read_only_options = check.call_args.args[0]
+        self.assertEqual((plain.exit_code, read_only.exit_code), (0, 0), plain.output + read_only.output)
+        self.assertEqual(plain_options, self.DEMO)
+        self.assertEqual(read_only_options, replace(self.DEMO, read_only=True), "each flag reaches its own field")
         validate.assert_not_called()
 
 

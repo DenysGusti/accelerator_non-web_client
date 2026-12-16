@@ -80,7 +80,7 @@ def notify_explorer(script_path: Path, mount_point: str, path_str: str, removed_
     """Notifies Windows Shell and refreshes Explorer windows for path_str."""
     log(f"Broadcasting SHChangeNotify on '{path_str}'...")
     try:
-        shell32 = ctypes.windll.shell32
+        shell32 = ctypes.WinDLL("shell32")
         shell32.SHChangeNotify.argtypes = [ctypes.c_long, ctypes.c_uint, ctypes.c_wchar_p, ctypes.c_wchar_p]
         shell32.SHChangeNotify.restype = None
         if removed_dirs:
@@ -172,7 +172,8 @@ def run_watcher(mount_point: str, interval: float):
     # 1. Single-instance protection via Named Mutex
     ctypes.set_last_error(0)
     mutex = kernel32.CreateMutexW(None, True, mutex_name)
-    if ctypes.get_last_error() == ERROR_ALREADY_EXISTS:
+    # No handle: it exists but belongs to an elevated watcher (access denied).
+    if not mutex or ctypes.get_last_error() == ERROR_ALREADY_EXISTS:
         log(f"Another watcher is already active for {drive_root} ({mutex_name}). Exiting.")
         sys.exit(0)
 

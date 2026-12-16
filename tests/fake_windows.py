@@ -17,7 +17,7 @@ import subprocess
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Mapping, Optional, Sequence, Set
+from typing import Mapping, Sequence
 
 from accli.windows_mount.constants import DAEMON_IMAGE, MOUNT_EXE, MOUNT_TASK, UMOUNT_EXE, UMOUNT_TASK
 from accli.windows_mount.parsing import PersistentMapping, parse_unc_share_host
@@ -37,28 +37,28 @@ def result(returncode: int = 0, stdout: str = "", stderr: str = "") -> subproces
 
 @dataclass
 class Drive:
-    targets: List[str]
-    files: List[str] = field(default_factory=lambda: ["data.csv"])
+    targets: list[str]
+    files: list[str] = field(default_factory=lambda: ["data.csv"])
 
 
 @dataclass
 class Daemon:
     pid: int
     elevated: bool = True
-    host: Optional[str] = None
+    host: str | None = None
     """The loopback address it serves; None: any (tests that do not care)."""
 
 
 class FakeProcess:
     """What :meth:`FakeWindows.spawn_daemon` returns (the subset of ``Popen`` accli uses)."""
 
-    def __init__(self, fake: "FakeWindows", pid: int, exit_code: Optional[int] = None):
+    def __init__(self, fake: "FakeWindows", pid: int, exit_code: int | None = None):
         self._fake = fake
         self.pid = pid
         self.returncode = exit_code
         self.terminated = False
 
-    def poll(self) -> Optional[int]:
+    def poll(self) -> int | None:
         return self.returncode
 
     def terminate(self) -> None:
@@ -67,20 +67,20 @@ class FakeProcess:
 
 
 class FakeWindows:
-    def __init__(self, tmp_dir: Optional[Path] = None):
+    def __init__(self, tmp_dir: Path | None = None):
         self.state_dir = Path(tmp_dir or tempfile.mkdtemp(prefix="fake-windows-")) / ".accli"
         self.session = SESSION
         self.admin = False
-        self.drives: Dict[str, Drive] = {"C": Drive(targets=["\\Device\\HarddiskVolume4"])}
-        self.persistent: Dict[str, PersistentMapping] = {}
-        self.nfs_mounts: Set[str] = set()
+        self.drives: dict[str, Drive] = {"C": Drive(targets=["\\Device\\HarddiskVolume4"])}
+        self.persistent: dict[str, PersistentMapping] = {}
+        self.nfs_mounts: set[str] = set()
         self.nfs_table_unknown = False
-        self.tasks: Set[str] = {MOUNT_TASK, UMOUNT_TASK}
-        self.daemon: Optional[Daemon] = None
-        self.project_files: List[str] = ["data.csv"]
-        self.labels: Dict[str, str] = {}
-        self.services: Dict[str, bool] = {"NfsRdr": True, "NfsClnt": True}
-        self.processes: Dict[int, str] = {}
+        self.tasks: set[str] = {MOUNT_TASK, UMOUNT_TASK}
+        self.daemon: Daemon | None = None
+        self.project_files: list[str] = ["data.csv"]
+        self.labels: dict[str, str] = {}
+        self.services: dict[str, bool] = {"NfsRdr": True, "NfsClnt": True}
+        self.processes: dict[int, str] = {}
         """Other running processes: PID -> image name."""
 
         # Failure modes
@@ -90,33 +90,33 @@ class FakeWindows:
         """``net use X: /delete`` exits 0 but keeps the 'Unavailable' HKCU\\Network entry."""
         self.umount_fails = False
         """``umount -f`` cannot remove the drive."""
-        self.mount_error: Optional[str] = None
+        self.mount_error: str | None = None
         """mount.exe fails with this stderr."""
         self.mount_hangs = False
         """mount.exe never returns (hits its hard timeout)."""
         self.daemon_crashes_on_start = False
         self.portmapper_down = False
         self.uac_approved = True
-        self.probe_error: Optional[OSError] = None
+        self.probe_error: OSError | None = None
 
         # Recordings
         self.clock = 0.0
-        self.commands: List[List[str]] = []
-        self.powershell: List[str] = []
-        self.waited_for_person: List[List[str]] = []
-        self.killed_images: List[str] = []
-        self.removed_dos_devices: List[str] = []
-        self.events: List[tuple] = []
-        self.terminated_pids: List[int] = []
-        self.live_events: Set[str] = set()
+        self.commands: list[list[str]] = []
+        self.powershell: list[str] = []
+        self.waited_for_person: list[list[str]] = []
+        self.killed_images: list[str] = []
+        self.removed_dos_devices: list[str] = []
+        self.events: list[tuple] = []
+        self.terminated_pids: list[int] = []
+        self.live_events: set[str] = set()
         """Named events that exist in the session, e.g. a running watcher's stop event."""
-        self.timeline: List[tuple] = []
+        self.timeline: list[tuple] = []
         """Commands (``("cmd", argv)``) and events in the order they happened."""
         self._next_pid = 4000
 
     # ------------------------------------------------------------------ scenario helpers
 
-    def start_daemon(self, elevated: bool = True, host: Optional[str] = None) -> Daemon:
+    def start_daemon(self, elevated: bool = True, host: str | None = None) -> Daemon:
         self._next_pid += 1
         self.daemon = Daemon(pid=self._next_pid, elevated=elevated, host=host)
         return self.daemon
@@ -134,7 +134,7 @@ class FakeWindows:
     def add_stale_persistent(self, letter: str, host: str, provider: str = NFS_PROVIDER) -> None:
         self.persistent[letter] = PersistentMapping(f"\\\\{host}\\!", provider)
 
-    def ran(self, *prefix: str) -> List[List[str]]:
+    def ran(self, *prefix: str) -> list[list[str]]:
         return [c for c in self.commands if c[: len(prefix)] == list(prefix)]
 
     def _event(self, event: tuple) -> None:
@@ -155,7 +155,7 @@ class FakeWindows:
 
     # ------------------------------------------------------------------ commands
 
-    def run(self, cmd: Sequence[str], timeout: float, capture: bool = False) -> Optional[subprocess.CompletedProcess]:
+    def run(self, cmd: Sequence[str], timeout: float, capture: bool = False) -> subprocess.CompletedProcess | None:
         cmd = list(cmd)
         self.commands.append(cmd)
         self.timeline.append(("cmd", cmd))
@@ -175,7 +175,7 @@ class FakeWindows:
     def _blocked(self) -> bool:
         return self.wedged and self.daemon is not None
 
-    def _net_use_delete(self, target: str) -> Optional[subprocess.CompletedProcess]:
+    def _net_use_delete(self, target: str) -> subprocess.CompletedProcess | None:
         if self._blocked():
             return None
         if target.startswith("\\\\"):
@@ -192,7 +192,7 @@ class FakeWindows:
             return result(stdout=f"{letter}: was deleted successfully.")
         return result(returncode=2, stderr="The network connection could not be found.")
 
-    def _umount(self, drive: str) -> Optional[subprocess.CompletedProcess]:
+    def _umount(self, drive: str) -> subprocess.CompletedProcess | None:
         if self._blocked():
             return None
         letter = drive.rstrip(":").upper()
@@ -202,7 +202,7 @@ class FakeWindows:
         self.nfs_mounts.discard(letter)
         return result() if existed else result(returncode=1, stderr="No mount for that drive.")
 
-    def _mount(self, share: str, drive: str) -> Optional[subprocess.CompletedProcess]:
+    def _mount(self, share: str, drive: str) -> subprocess.CompletedProcess | None:
         letter = drive.rstrip(":").upper()
         if self.mount_hangs:
             return None
@@ -220,7 +220,7 @@ class FakeWindows:
             self.stop_daemon()
         return result()
 
-    def run_powershell(self, script: str, timeout: float = 15, capture: bool = True) -> Optional[subprocess.CompletedProcess]:
+    def run_powershell(self, script: str, timeout: float = 15, capture: bool = True) -> subprocess.CompletedProcess | None:
         return self.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script], timeout, capture)
 
     def run_waiting_for_person(self, cmd: Sequence[str]) -> subprocess.CompletedProcess:
@@ -242,14 +242,14 @@ class FakeWindows:
             return FakeProcess(self, self._next_pid, exit_code=1)
         return FakeProcess(self, self.start_daemon().pid)
 
-    def spawn_detached(self, args: Sequence[str]) -> Optional[int]:
+    def spawn_detached(self, args: Sequence[str]) -> int | None:
         self._event(("spawn_detached", list(args)))
         self._next_pid += 1
         return self._next_pid
 
     # ------------------------------------------------------------------ processes
 
-    def process_ids(self, image: str) -> List[int]:
+    def process_ids(self, image: str) -> list[int]:
         if image.lower() == DAEMON_IMAGE and self.daemon is not None:
             return [self.daemon.pid]
         return []
@@ -257,7 +257,7 @@ class FakeWindows:
     def is_process_running(self, image: str) -> bool:
         return bool(self.process_ids(image))
 
-    def process_image(self, pid: int) -> Optional[str]:
+    def process_image(self, pid: int) -> str | None:
         if self.daemon is not None and self.daemon.pid == pid:
             return DAEMON_IMAGE
         return self.processes.get(pid)
@@ -274,10 +274,10 @@ class FakeWindows:
 
     # ------------------------------------------------------------------ drives
 
-    def logical_drives(self) -> Set[str]:
+    def logical_drives(self) -> set[str]:
         return set(self.drives)
 
-    def dos_device_targets(self, letter: str) -> List[str]:
+    def dos_device_targets(self, letter: str) -> list[str]:
         drive = self.drives.get(letter)
         return list(drive.targets) if drive else []
 
@@ -291,7 +291,7 @@ class FakeWindows:
         self.removed_dos_devices.append(letter)
         return True
 
-    def persistent_mapping(self, letter: str) -> Optional[PersistentMapping]:
+    def persistent_mapping(self, letter: str) -> PersistentMapping | None:
         return self.persistent.get(letter)
 
     def delete_persistent_mapping(self, letter: str) -> bool:
@@ -311,23 +311,23 @@ class FakeWindows:
     def nfs_client_installed(self) -> bool:
         return True
 
-    def nfs_client_mounts(self) -> Optional[Set[str]]:
+    def nfs_client_mounts(self) -> set[str] | None:
         return None if self.nfs_table_unknown else set(self.nfs_mounts)
 
-    def nfs_client_table_text(self) -> Optional[str]:
+    def nfs_client_table_text(self) -> str | None:
         rows = "".join(f"{letter}:       \\\\host\\!\n" for letter in sorted(self.nfs_mounts))
         return "Local    Remote                                 Properties\n" + "-" * 79 + "\n" + rows
 
-    def logon_session_id(self) -> Optional[str]:
+    def logon_session_id(self) -> str | None:
         return self.session
 
-    def _drive_of(self, path: str) -> Optional[Drive]:
+    def _drive_of(self, path: str) -> Drive | None:
         return self.drives.get(path[:1].upper()) if len(path) >= 2 and path[1] == ":" else None
 
     def path_exists(self, path: str) -> bool:
         return self._drive_of(path) is not None
 
-    def list_dir(self, path: str) -> List[str]:
+    def list_dir(self, path: str) -> list[str]:
         if self.probe_error is not None:
             raise self.probe_error
         drive = self._drive_of(path)
@@ -342,7 +342,7 @@ class FakeWindows:
 
     # ------------------------------------------------------------------ services & tasks
 
-    def service_running(self, name: str) -> Optional[bool]:
+    def service_running(self, name: str) -> bool | None:
         return self.services.get(name)
 
     def start_service(self, name: str) -> bool:
@@ -366,7 +366,7 @@ class FakeWindows:
     def end_task(self, name: str) -> None:
         self._event(("end_task", name))
 
-    def wait_task_idle(self, name: str, timeout: float, require_running_service: Optional[str] = None) -> bool:
+    def wait_task_idle(self, name: str, timeout: float, require_running_service: str | None = None) -> bool:
         self._event(("wait_task_idle", name, timeout))
         return True
 
@@ -383,7 +383,7 @@ class FakeWindows:
     def configure_nfs_drive_cache(self, letter: str) -> None:
         self._event(("nfs_cache", letter))
 
-    def mountpoints2_subkeys(self) -> List[str]:
+    def mountpoints2_subkeys(self) -> list[str]:
         return list(self.labels)
 
     def set_mountpoints2_label(self, subkey: str, label: str) -> None:

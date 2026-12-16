@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from typing import Any, Optional, Set, Tuple
+from typing import Any
 
 # Hosts used by hf-mount < v0.14.0 before it switched to per-mount 127.0.0.0/8 addresses.
 LEGACY_LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "localhost.")
@@ -40,7 +40,7 @@ def loopback_host_for(mount_point: Any) -> str:
     return f"127.{b}.{c}.{d}"
 
 
-def normalize_drive_letter(drive: Any) -> Optional[str]:
+def normalize_drive_letter(drive: Any) -> str | None:
     """``"w"``, ``"W:"``, ``"W:\\"`` -> ``"W"``; anything that is not one ASCII letter -> None."""
     letter = str(drive).strip().rstrip(":\\/").upper()
     if len(letter) == 1 and letter.isascii() and letter.isalpha():
@@ -67,7 +67,7 @@ def unc_share(host: str) -> str:
     return f"\\\\{host}\\!"
 
 
-def parse_unc_share_host(remote_path: str) -> Optional[str]:
+def parse_unc_share_host(remote_path: str) -> str | None:
     """``\\\\127.0.0.1\\!`` (optionally with a trailing backslash) -> ``127.0.0.1``."""
     m = _UNC_SHARE_RE.match(remote_path.strip())
     return m.group(1) if m else None
@@ -88,7 +88,7 @@ class PersistentMapping:
         return host is not None and is_loopback_nfs_host(host)
 
     @property
-    def host(self) -> Optional[str]:
+    def host(self) -> str | None:
         return parse_unc_share_host(self.remote_path)
 
 
@@ -102,14 +102,14 @@ class MrxNfsTarget:
 
     raw: str
     host: str
-    letter: Optional[str]
-    session_id: Optional[str]
+    letter: str | None
+    session_id: str | None
 
     @property
     def is_accli_loopback(self) -> bool:
         return is_loopback_nfs_host(self.host)
 
-    def belongs_to(self, letter: str, session_id: Optional[str]) -> bool:
+    def belongs_to(self, letter: str, session_id: str | None) -> bool:
         """
         False if the target was made for another drive letter or another logon session (e.g.
         mirrored into the elevated token by EnableLinkedConnections, where this session's NFS
@@ -123,7 +123,7 @@ class MrxNfsTarget:
         return self.session_id == session_id.lower()
 
 
-def parse_mrxnfs_target(target: str) -> Optional[MrxNfsTarget]:
+def parse_mrxnfs_target(target: str) -> MrxNfsTarget | None:
     m = _MRXNFS_TARGET_RE.match(target.strip())
     if not m:
         return None
@@ -136,13 +136,13 @@ def parse_mrxnfs_target(target: str) -> Optional[MrxNfsTarget]:
     )
 
 
-def parse_nfs_client_mounts(mount_exe_output: str) -> Optional[Set[str]]:
+def parse_nfs_client_mounts(mount_exe_output: str) -> set[str] | None:
     """
     Drive letters listed by ``mount.exe`` (no arguments). Returns None unless the table's dashed
     separator is found, so unexpected or localized output never reads as "no mounts".
     """
     saw_separator = False
-    drives: Set[str] = set()
+    drives: set[str] = set()
     for line in mount_exe_output.splitlines():
         if not saw_separator:
             saw_separator = bool(_MOUNT_EXE_SEPARATOR_RE.match(line))
@@ -153,11 +153,11 @@ def parse_nfs_client_mounts(mount_exe_output: str) -> Optional[Set[str]]:
     return drives if saw_separator else None
 
 
-def mountpoints2_subkeys(host: str) -> Tuple[str, str]:
+def mountpoints2_subkeys(host: str) -> tuple[str, str]:
     """Explorer keeps a share's label under both ``##<host>#!`` and ``##<host>#!#``."""
     return f"##{host}#!", f"##{host}#!#"
 
 
-def mountpoints2_host(subkey: str) -> Optional[str]:
+def mountpoints2_host(subkey: str) -> str | None:
     m = _MOUNTPOINTS2_SUBKEY_RE.match(subkey)
     return m.group(1) if m else None

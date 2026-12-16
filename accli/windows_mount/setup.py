@@ -3,13 +3,12 @@
 from __future__ import annotations
 
 import json
-import os
 import re
 import shutil
 import sys
 import tempfile
 from pathlib import Path
-from typing import Any, Callable, Dict, Optional, Tuple
+from typing import Any, Callable
 
 import typer
 from rich import print
@@ -35,7 +34,7 @@ def read_windows_log_text(log_path: Path) -> str:
     return raw.decode("utf-8-sig", errors="replace")
 
 
-def print_log_tail(log_path: Path, max_lines: int = 15, heading: Optional[str] = None) -> None:
+def print_log_tail(log_path: Path, max_lines: int = 15, heading: str | None = None) -> None:
     """Print the last non-empty lines of a log, if it exists."""
     try:
         if not log_path.is_file():
@@ -54,7 +53,7 @@ def print_windows_mount_logs(max_lines: int = 15, config_dir: Path = PROGRAM_DAT
         print_log_tail(config_dir / log_name, max_lines)
 
 
-def load_windows_mount_config(config_dir: Path = PROGRAM_DATA_DIR) -> Optional[Dict[str, Any]]:
+def load_windows_mount_config(config_dir: Path = PROGRAM_DATA_DIR) -> dict[str, Any] | None:
     """ProgramData ``mount_config.json`` (written by the Task Scheduler path), or None."""
     config_file = config_dir / "mount_config.json"
     if not config_file.is_file():
@@ -69,7 +68,7 @@ def load_windows_mount_config(config_dir: Path = PROGRAM_DATA_DIR) -> Optional[D
 # ---------------------------------------------------------------- helper scripts & binaries
 
 
-def locate_setup_nfs_script() -> Optional[Path]:
+def locate_setup_nfs_script() -> Path | None:
     """Find ``setup-nfs.ps1`` shipped with accli (also inside a PyInstaller bundle)."""
     candidates = []
     if hasattr(sys, "_MEIPASS"):
@@ -78,14 +77,14 @@ def locate_setup_nfs_script() -> Optional[Path]:
     return next((path for path in candidates if path.is_file()), None)
 
 
-def extract_helper_scripts_from_setup(setup_script_path: Path) -> Tuple[Optional[str], Optional[str]]:
+def extract_helper_scripts_from_setup(setup_script_path: Path) -> tuple[str | None, str | None]:
     """
     Extract the run-mount-helper.ps1 and run-umount-helper.ps1 templates from setup-nfs.ps1, so
     setup-nfs.ps1 stays the single source of truth.
     """
     content = setup_script_path.read_text(encoding="utf-8")
 
-    def _extract(var_name: str) -> Optional[str]:
+    def _extract(var_name: str) -> str | None:
         match = re.search(rf"\${var_name}\s*=\s*@'\r?\n(.*?)\r?\n'@", content, re.DOTALL)
         return match.group(1).replace("\r\n", "\n") + "\n" if match else None
 
@@ -217,7 +216,7 @@ def _audit_script(cert_sha1: str) -> str:
     )
 
 
-def _audit(cert_sha1: str) -> Dict[str, bool]:
+def _audit(cert_sha1: str) -> dict[str, bool]:
     audit = dict.fromkeys(("NFS", "REG", "ANON", "CACHE", "TASK", "CERT"), False)
     result = get_system().run_powershell(_audit_script(cert_sha1), timeout=_AUDIT_TIMEOUT_SECS)
     if result is None or result.returncode != 0:
@@ -231,8 +230,8 @@ def _audit(cert_sha1: str) -> Dict[str, bool]:
 
 
 def enable_windows_nfs_features(
-    server_url: Optional[str],
-    refresh_cert_cb: Callable[[Optional[str]], Any],
+    server_url: str | None,
+    refresh_cert_cb: Callable[[str | None], Any],
     require_cert_cb: Callable[..., Any],
 ) -> None:
     """Check, and if needed enable, the NFS client, registry policies, Task Scheduler gateway and certificate."""
@@ -283,20 +282,19 @@ def enable_windows_nfs_features(
         print(f"[bold red]ERROR: Failed to read setup-nfs.ps1: {e}[/bold red]")
         raise typer.Exit(1)
 
-    temp_dir = tempfile.gettempdir()
-    temp_file_path = os.path.join(temp_dir, "accli_nfs_setup.ps1")
-    temp_cert_path = os.path.join(temp_dir, f"accli-storage-{storage_cert.sha1}.crt")
+    temp_dir = Path(tempfile.gettempdir())
+    temp_file_path = temp_dir / "accli_nfs_setup.ps1"
+    temp_cert_path = temp_dir / f"accli-storage-{storage_cert.sha1}.crt"
     try:
-        with open(temp_file_path, "w", encoding="utf-8") as f:
-            f.write(setup_script_content)
+        temp_file_path.write_text(setup_script_content, encoding="utf-8")
         try:
             shutil.copyfile(storage_cert.path, temp_cert_path)
         except OSError as e:
             print(f"[bold red]ERROR: {e}[/bold red]")
             raise typer.Exit(1)
 
-        escaped_temp_file = temp_file_path.replace("'", "''")
-        escaped_temp_cert = temp_cert_path.replace("'", "''")
+        escaped_temp_file = str(temp_file_path).replace("'", "''")
+        escaped_temp_cert = str(temp_cert_path).replace("'", "''")
         ps_params = [f'-CertPath "{escaped_temp_cert}"', f"-ExpectedThumbprint {storage_cert.sha1}"]
         if nfs_ok:
             ps_params.append("-NfsAlreadyEnabled")
@@ -339,6 +337,6 @@ def enable_windows_nfs_features(
     finally:
         for path in (temp_file_path, temp_cert_path):
             try:
-                os.remove(path)
+                path.unlink(missing_ok=True)
             except OSError:
                 pass

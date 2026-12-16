@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import enum
 from dataclasses import dataclass
-from typing import Optional, Set, Tuple
+from functools import cached_property
 
 from .parsing import MrxNfsTarget, PersistentMapping, normalize_drive_letter, parse_mrxnfs_target
 from .system import WindowsSystem
@@ -47,9 +47,9 @@ class DriveObservation:
     letter: str
     present: bool
     """In ``GetLogicalDrives()``."""
-    loopback_target: Optional[MrxNfsTarget]
+    loopback_target: MrxNfsTarget | None
     """This session's accli loopback MRxNfs DOS target for the letter, if any."""
-    persistent: Optional[PersistentMapping]
+    persistent: PersistentMapping | None
     mirrored: bool = False
     """An accli loopback target of the other logon session: accli's, but not this session's to remove."""
 
@@ -58,7 +58,7 @@ class DriveObservation:
         return self.persistent is not None and self.persistent.is_accli_loopback_nfs
 
     @property
-    def host(self) -> Optional[str]:
+    def host(self) -> str | None:
         """The loopback host the letter points at, from the DOS target or the persistent entry."""
         if self.loopback_target is not None:
             return self.loopback_target.host
@@ -67,7 +67,7 @@ class DriveObservation:
         return None
 
 
-def classify(obs: DriveObservation, nfs_client_mounts: Optional[Set[str]]) -> DriveState:
+def classify(obs: DriveObservation, nfs_client_mounts: set[str] | None) -> DriveState:
     """
     ``nfs_client_mounts`` is the set of letters the NFS client tracks, or None if unknown; unknown
     never makes a drive ORPHANED, so a live mount is never torn down on a guess.
@@ -85,9 +85,6 @@ def classify(obs: DriveObservation, nfs_client_mounts: Optional[Set[str]]) -> Dr
     return DriveState.FOREIGN
 
 
-_UNSET = object()
-
-
 class DriveInspector:
     """
     Observes and classifies drive letters. Queries the NFS client table (``mount.exe``, which can
@@ -96,26 +93,21 @@ class DriveInspector:
 
     def __init__(self, system: WindowsSystem):
         self._system = system
-        self._session_id = _UNSET
-        self._nfs_mounts = _UNSET
-        self._logical: Optional[Set[str]] = None
 
-    @property
-    def session_id(self) -> Optional[str]:
-        if self._session_id is _UNSET:
-            self._session_id = self._system.logon_session_id()
-        return self._session_id
+    @cached_property
+    def session_id(self) -> str | None:
+        return self._system.logon_session_id()
 
-    @property
-    def nfs_client_mounts(self) -> Optional[Set[str]]:
-        if self._nfs_mounts is _UNSET:
-            self._nfs_mounts = self._system.nfs_client_mounts()
-        return self._nfs_mounts
+    @cached_property
+    def nfs_client_mounts(self) -> set[str] | None:
+        return self._system.nfs_client_mounts()
+
+    @cached_property
+    def _logical_drives(self) -> set[str]:
+        return self._system.logical_drives()
 
     def present(self, letter: str) -> bool:
-        if self._logical is None:
-            self._logical = self._system.logical_drives()
-        return letter in self._logical
+        return letter in self._logical_drives
 
     def observe(self, drive: str) -> DriveObservation:
         letter = normalize_drive_letter(drive)
@@ -141,5 +133,5 @@ class DriveInspector:
         needs_table = obs.present and obs.loopback_target is not None
         return classify(obs, self.nfs_client_mounts if needs_table else None)
 
-    def observe_all(self) -> Tuple[DriveObservation, ...]:
+    def observe_all(self) -> tuple[DriveObservation, ...]:
         return tuple(self.observe(chr(code)) for code in range(ord("A"), ord("Z") + 1))

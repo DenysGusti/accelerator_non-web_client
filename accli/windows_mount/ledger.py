@@ -13,7 +13,6 @@ import json
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Optional
 
 from .system import WindowsSystem
 
@@ -39,7 +38,7 @@ class MountRecord:
     project_slug: str
     launch: str
     """How the daemon was started: ``"task"``, ``"admin"`` or ``"uac"``."""
-    daemon_pid: Optional[int] = None
+    daemon_pid: int | None = None
     """The daemon this mount started; None if it could not be told apart from other daemons."""
     started_at: float = field(default_factory=time.time)
     server_url: str = ""
@@ -57,7 +56,7 @@ def _path(system: WindowsSystem) -> Path:
     return system.user_state_dir() / LEDGER_FILENAME
 
 
-def load(system: WindowsSystem) -> Optional[MountRecord]:
+def load(system: WindowsSystem) -> MountRecord | None:
     try:
         data = json.loads(_path(system).read_text(encoding="utf-8"))
         return MountRecord(**{k: data[k] for k in MountRecord.__dataclass_fields__ if k in data})
@@ -74,7 +73,7 @@ def save(system: WindowsSystem, record: MountRecord) -> None:
         pass
 
 
-def clear(system: WindowsSystem, drive: Optional[str] = None) -> None:
+def clear(system: WindowsSystem, drive: str | None = None) -> None:
     """Forget the record (only if it is for ``drive``, when given)."""
     record = load(system)
     if record is not None and drive is not None and record.drive.upper() != drive.upper():

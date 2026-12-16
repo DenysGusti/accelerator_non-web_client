@@ -59,12 +59,8 @@ class FakeWindowsTestCase(unittest.TestCase):
         hf_mount_bin = self.tmp / "hf-mount-nfs.exe"
         hf_mount_bin.write_bytes(b"bin")
         windows_mount.start_windows_mount(
-            project_slug=project,
+            options=windows_mount.MountOptions(project_slug=project, server_url="https://acc.example"),
             mount_point_abs=mount_point,
-            mode="bucket",
-            overlay=False,
-            read_only=False,
-            server_url="https://acc.example",
             token="token",
             db_path=str(self.tmp / "db.json"),
             cache_base=self.tmp / "cache",

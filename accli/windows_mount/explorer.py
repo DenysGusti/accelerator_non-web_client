@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Iterable, Optional
+from typing import Iterable
 
 from .parsing import is_loopback_nfs_host, mountpoints2_host, mountpoints2_subkeys, normalize_drive_letter
 from .system import WindowsSystem, ps_quote
@@ -54,7 +54,7 @@ def label_drive(system: WindowsSystem, drive_root: str, label: str = "", host: s
         system.broadcast_drive_change(letter, arrival=True)
 
 
-def clear_loopback_labels(system: WindowsSystem, hosts: Optional[Iterable[str]] = None) -> None:
+def clear_loopback_labels(system: WindowsSystem, hosts: Iterable[str] | None = None) -> None:
     """
     Remove accli's MountPoints2 labels for ``hosts`` (default: every loopback host Explorer has a
     key for). Non-loopback shares are never touched.
