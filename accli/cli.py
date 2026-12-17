@@ -1397,7 +1397,10 @@ def mount_start(
     if fuse:
         args.extend(["--fuse", "--advanced-writes"])
 
-    args.extend(["--token-file", get_db_path(), "--hub-endpoint", server_url, mode, project_slug, str(mount_point_abs)])
+    # Every option below belongs to hf-mount itself, and `bucket`/`repo` is a subcommand,
+    # so they all have to come before it: clap parses anything after the subcommand against
+    # the subcommand's own arguments and rejects the rest.
+    args.extend(["--token-file", get_db_path(), "--hub-endpoint", server_url])
     if overlay:
         args.append("--overlay")
     if read_only:
@@ -1408,6 +1411,7 @@ def mount_start(
         # re-checking each file separately. Changes are picked up when a folder is listed
         # again rather than in the background; --watch restores the old behaviour.
         args.extend(["--poll-interval-secs", "0", "--live-follow", "false"])
+    args.extend([mode, project_slug, str(mount_point_abs)])
 
     print(f"[bold cyan]Starting mount for project '[white]{project_slug}[/white]' at '[white]{mount_point_abs}[/white]'...[/bold cyan]")
     try:

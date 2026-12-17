@@ -506,6 +506,9 @@ def start_windows_mount(
     watch: bool = False,
 ) -> None:
     """Start the daemon (task, elevated spawn, or UAC) and map the drive in the user session."""
+    # Every option here belongs to hf-mount itself, and `bucket`/`repo` is a subcommand, so
+    # they all have to come before it: clap parses anything after the subcommand against the
+    # subcommand's own arguments and rejects the rest.
     args = [
         str(hf_mount_bin),
         "--token-file", db_path,
@@ -513,9 +516,6 @@ def start_windows_mount(
         "--cache-dir", str(cache_base / "hf-mount"),
         "--uid", "0",
         "--gid", "0",
-        options.mode,
-        options.project_slug,
-        str(mount_point_abs),
     ]
     if options.overlay:
         args.append("--overlay")
@@ -527,6 +527,11 @@ def start_windows_mount(
         # each file separately. Matters most here, because the Windows NFS client has no
         # attribute-cache timeout to fall back on. `accli mount start --watch` turns it on.
         args.extend(["--poll-interval-secs", "0", "--live-follow", "false"])
+    args.extend([
+        options.mode,
+        options.project_slug,
+        str(mount_point_abs),
+    ])
 
     print(f"[bold cyan]Starting Windows NFS mount for project '[white]{options.project_slug}[/white]' at '[white]{mount_point_abs}[/white]' in background...[/bold cyan]")
     system = get_system()
