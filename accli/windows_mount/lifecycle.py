@@ -503,6 +503,7 @@ def start_windows_mount(
     hf_mount_bin: Path,
     env: dict[str, str],
     config_dir: Path = PROGRAM_DATA_DIR,
+    watch: bool = False,
 ) -> None:
     """Start the daemon (task, elevated spawn, or UAC) and map the drive in the user session."""
     args = [
@@ -520,6 +521,12 @@ def start_windows_mount(
         args.append("--overlay")
     if options.read_only:
         args.append("--read-only")
+    if not watch:
+        # No background watcher: hf-mount lets a folder listing expire and refreshes the
+        # whole folder in one request, instead of trusting the listing forever and checking
+        # each file separately. Matters most here, because the Windows NFS client has no
+        # attribute-cache timeout to fall back on. `accli mount start --watch` turns it on.
+        args.extend(["--poll-interval-secs", "0", "--live-follow", "false"])
 
     print(f"[bold cyan]Starting Windows NFS mount for project '[white]{options.project_slug}[/white]' at '[white]{mount_point_abs}[/white]' in background...[/bold cyan]")
     system = get_system()

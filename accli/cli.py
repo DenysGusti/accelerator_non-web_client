@@ -1284,6 +1284,7 @@ def mount_start(
     fuse: Annotated[bool, typer.Option("--fuse", "-f", help="Use FUSE backend instead of the default NFS backend.")] = False,
     overlay: Annotated[bool, typer.Option("--overlay", "-o", help="Enable overlay mode (local writes only, remote read-only).")] = False,
     read_only: Annotated[bool, typer.Option("--read-only", "-r", help="Force read-only mount.")] = False,
+    watch: Annotated[bool, typer.Option("--watch/--no-watch", help="Watch the project for changes in the background. Off by default: with it on, hf-mount never re-lists a folder and instead checks every file individually, so browsing a large folder costs one request per file.")] = False,
     binary_version: Annotated[str, typer.Option("--binary-version", "-b", help="Specific hf-mount release version to download.")] = mount_downloader.DEFAULT_VERSION,
 ):
     """
@@ -1386,6 +1387,7 @@ def mount_start(
             server_xet_cache_dir=server_xet_cache_dir,
             hf_mount_bin=hf_mount_bin,
             env=env,
+            watch=watch,
         )
         return
 
@@ -1400,6 +1402,12 @@ def mount_start(
         args.append("--overlay")
     if read_only:
         args.append("--read-only")
+    if not watch:
+        # No background watcher. hf-mount then lets a folder listing expire and refreshes
+        # the whole folder with one request, instead of trusting the listing forever and
+        # re-checking each file separately. Changes are picked up when a folder is listed
+        # again rather than in the background; --watch restores the old behaviour.
+        args.extend(["--poll-interval-secs", "0", "--live-follow", "false"])
 
     print(f"[bold cyan]Starting mount for project '[white]{project_slug}[/white]' at '[white]{mount_point_abs}[/white]'...[/bold cyan]")
     try:
@@ -1420,6 +1428,38 @@ def mount_start(
             raise e
         print(f"[bold red]ERROR: Failed to execute mount process: {e}[/bold red]")
         raise typer.Exit(1)
+
+
+@mount_app.command("refresh")
+def mount_refresh(
+    mount_point: Annotated[Path, typer.Argument(help="Mount point to refresh.")] = None,
+):
+    """
+    Bring a mount up to date with the project right now.
+
+    A mount started without --watch has no background watcher: it notices new and deleted
+    files when a folder is listed again, and picks up a file someone overwrote in place
+    only on a refresh. This forces a full refresh and waits for it to finish.
+    """
+    if mount_point is None:
+        print("[bold red]ERROR: give the mount point to refresh.[/bold red]")
+        raise typer.Exit(1)
+
+    refresh_file = Path(mount_point).expanduser().resolve() / ".hf_refresh"
+    try:
+        # Reading the file blocks until hf-mount has finished one refresh round.
+        refresh_file.read_text()
+    except FileNotFoundError:
+        print(
+            f"[bold red]ERROR: {refresh_file} not found. Is '{mount_point}' an Accelerator mount,"
+            " started with a recent accli?[/bold red]"
+        )
+        raise typer.Exit(1)
+    except OSError as error:
+        print(f"[bold red]ERROR: refresh failed: {error}[/bold red]")
+        raise typer.Exit(1)
+
+    print(f"[bold green]Mount '{mount_point}' is up to date.[/bold green]")
 
 
 @mount_app.command("stop")
