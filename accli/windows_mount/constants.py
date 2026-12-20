@@ -22,6 +22,17 @@ NFS_MOUNT_RETRIES = 3
 NFS_MOUNT_RPC_BUDGET_SECS = NFS_MOUNT_SOFT_TIMEOUT_SECS * (NFS_MOUNT_RETRIES + 1)
 # Keep the mount.exe command timeout above the worst-case soft-mount RPC budget.
 NFS_MOUNT_CMD_TIMEOUT_SECS = NFS_MOUNT_RPC_BUDGET_SECS + 5
+# Mitigation for infinite READDIR loop / Explorer hang on large directories:
+# nfsserve's `nfsproc3_readdir` ignores `args.cookie` (calling `readdir_simple` -> `start_after=0`),
+# so any directory whose READDIR entries exceed `rsize` loops forever returning page 1 with eof=false.
+# Setting 1024 KB (1 MiB, Windows Client for NFS max and nfsserve's `dtpref`/`rtmax`/`wtmax`) keeps
+# multi-hundred-file directories in a single READDIR reply until upstream merges the cookie fix into
+# the `feat/portmap-listener` branch pinned by hf-mount.
+#   - https://github.com/iiasa/accelerator_non-web_client/issues/52
+#   - https://github.com/huggingface/nfsserve/pull/50
+#   - https://github.com/huggingface/nfsserve/pull/44
+NFS_MOUNT_RSIZE_KB = 1024
+NFS_MOUNT_WSIZE_KB = 1024
 NFS_PORTMAPPER_PORT = 111
 NFS_PORTMAPPER_WAIT_SECS = 15.0
 NFS_DRIVE_PROBE_TIMEOUT_SECS = 15.0
