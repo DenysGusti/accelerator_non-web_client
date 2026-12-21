@@ -23,7 +23,9 @@ from accli.windows_mount.constants import (
     MOUNT_TASK,
     NFS_MOUNT_CMD_TIMEOUT_SECS,
     NFS_MOUNT_RETRIES,
+    NFS_MOUNT_RSIZE_KB,
     NFS_MOUNT_SOFT_TIMEOUT_SECS,
+    NFS_MOUNT_WSIZE_KB,
     NFS_PORTMAPPER_PORT,
     NFS_PORTMAPPER_WAIT_SECS,
     UMOUNT_EXE,
@@ -95,6 +97,8 @@ class TestStart(FakeWindowsTestCase):
         self.assertIn(f"\\\\{W_HOST}\\!", mount_cmd)
         self.assertIn(f"timeout={NFS_MOUNT_SOFT_TIMEOUT_SECS}", mount_cmd)
         self.assertIn(f"retry={NFS_MOUNT_RETRIES}", mount_cmd)
+        self.assertIn(f"rsize={NFS_MOUNT_RSIZE_KB}", mount_cmd)
+        self.assertIn(f"wsize={NFS_MOUNT_WSIZE_KB}", mount_cmd)
         self.assertIn("mtype=soft", mount_cmd)
         for subkey in mountpoints2_subkeys(W_HOST):
             self.assertEqual(self.win.labels[subkey], "Accelerator (mykola-playground)")
